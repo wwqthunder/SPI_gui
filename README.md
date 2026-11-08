@@ -77,7 +77,7 @@ python SpiControl.py [profile.json | old table .csv/.xlsx/.xlsm]
 * **Watches** replace the ShortCutList and the Picker: buses are found from field names such as
   `FLL_KP<0>`; others are picked by clicking bits on the tiles (with an optional binary point).
 * **Links** — NI USB-8452, Raspberry Pi Pico W boards (Discover), each chip routed to one link.
-  *Links ▸ Simulate hardware* runs everything against in-memory chips.
+  *Connection ▸ Simulate hardware* runs everything against in-memory chips.
 * Edits stay unsent until *Write*; *Auto-write* sends each change at once.
 
 A minimal profile:
@@ -93,6 +93,81 @@ A minimal profile:
 
 Code layout: `spi_model.py` (profiles, values, operations; no Qt), `spi_links.py` (NI / Pico /
 simulator), `spi_widgets.py` and `spi_panels.py` (GUI). Tests: `python -m unittest discover tests`.
+
+### Communication and recovery
+
+Pico connections now use **SPI/TCP v2**: bounded length-prefixed frames, request IDs,
+a clock-in-Hz handshake and explicit replies. Update the PC and Pico together; the
+unframed firmware is not compatible. Copy `pico/main.py`, `spi_protocol.py` and your
+`pico/wifi_config.py` (kept out of the repository; see `pico/wifi_config.example.py`) to the
+Pico filesystem root. See [Pico deployment and protocol](pico/README.md).
+
+`SpiControl.py` runs NI and Pico operations in one serial worker (`spi_worker.py`).
+The worker uses a detached model; only the main Qt thread publishes results and updates
+widgets. Clicks, keys and shortcuts are ignored while a transfer runs (nothing greys out and
+keyboard focus stays); a transfer longer than 0.3 s shows a busy cursor and **Stop after
+transfer**, which stops a batch between transfers, preserving completed results and unsent
+edits. Closing the window waits for the active transfer, closes the links, and then joins the
+worker; threads are never forcibly terminated. A driver call must return before cleanup can finish.
+
+After a transfer error, reconnect explicitly: uncertain writes are not automatically retried.
+**Reconnect** / **Connect** looks a Pico up by name again when its last address does not answer
+(it may have rebooted with a new address). Two boards answering with the same name are reported
+and not connected, because chips are routed by that name.
+
+A dropped link leaves the last known values on screen, pale, until they are read again; they are
+not unsent changes and are not written back. Unsent bit edits stay unsent, and the next partial
+write reads the chip before merging those bits. Switching simulation mode forgets observations.
+
+Snapshots and `spi-values/2` files retain partial-bit masks and exclude read-only observations.
+Legacy `spi-values/1` files still load. Profiles and values are saved by replacing a fully
+written temporary file, so an interrupted/failed write does not truncate the previous file.
+
+### Picker in the new GUI
+
+Use **Pick bits**, click register bits in most-significant-first order, optionally **Add point**,
+name the result and **Save watch**. A watch can span registers and is applied to the selected
+chip. **Edit bits** reopens its bit selection; **Undo last**, **Clear**, and clicking a selected
+bit remove selections. Watches are stored in the profile. Read/write values are stored separately.
+
+`spi_widgets.TileGrid` and `BitStrip` handle clicks; `spi_panels.PickPanel` provides the editor;
+`spi_model.Session` owns the selection and `Watch` maps it to register bits;
+`spi_panels.WatchInspector` provides value editing and read/write controls.
+The new GUI does not import `Picker.py`.
+
+Click **Exit picking** on the left, **×** at the top of the picker, or press **Esc** to leave
+without saving the watch. Picking does not change register values. The normal inspector is
+hidden while picking so the picker controls stay together.
+
+### Register groups and menus
+
+**Registers ▸ New register group…** (Ctrl+G), or **+ Range** in the left rail, creates a named
+group of whole registers. Enter inclusive address ranges such as `A1-A8, A12, A20-A24`.
+These are register addresses, not old table row numbers; missing addresses are rejected.
+Groups are saved by **File ▸ Save profile as…**, together with watches.
+
+Select a group on the left and use **Read group** (F6) or **Write group** (F7).
+The default target is the current chip; **All chips in this profile** extends the operation
+to all chips. Group writes send each register's current value, including values already in
+sync. Read-only and unset registers are skipped, partial edits use read-modify-write, and
+registers outside the group are untouched. Offline chips are reported as skipped. A failed
+transfer stops the batch; **Stop after transfer** cancels between transfers. Group operations
+use the same serial worker as other IO.
+
+The menu bar contains **File**, **Connection**, **Registers**, and **View**. The header is
+red when no profile links are connected, green when all are connected, amber when only some
+are connected, and blue in simulation mode. NI also has a dedicated status badge and a
+connect/disconnect button; simulation is explicitly labeled so it cannot be mistaken for
+a physical connection.
+
+The test suite includes native ctypes signature checks, fragmented/failed TCP replies,
+masked snapshots, reconnects, cancellation, closing during IO, GUI thread ownership and
+repeated picker operations. It uses bundled fixtures under `tests/fixtures` and simulated
+hardware. It does not certify real-device timing or long-duration hardware stability.
+
+Run `python tests/stress_spi.py --cycles 1000` for a repeatable simulated GUI soak
+with two chips, 64 registers, repeated reconnects and Qt object-count checks.
+Add `--groups` to stress range read/write, group selection and picker exits instead of full-chip batches.
 
 ## Usage
 

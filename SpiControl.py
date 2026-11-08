@@ -14,11 +14,37 @@ from PyQt5.QtCore import Qt
 
 import spi_model as m
 from spi_links import LinkError, LinkSet
-from spi_panels import LinksPanel, PickPanel, RegisterInspector, Rail, WatchInspector, button, hbox, label
-from spi_widgets import QSS, AutoWriteButton, BitsMap, LinksButton, TileGrid, dot_icon
+from spi_worker import IoRunner
+from spi_panels import (LinksPanel, PickPanel, RegisterInspector, Rail, WatchInspector,
+                        RegisterGroupDialog, RegisterGroupInspector, button, hbox, label)
+from spi_widgets import QSS, AutoWriteButton, BitsMap, LinksButton, TileGrid, dot_icon, set_prop
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILE_FILTER = 'Profiles and old tables (*.json *.csv *.xlsx *.xls *.xlsm);;All files (*)'
+
+
+class InputBlocker(QtCore.QObject):
+    """While a transfer runs, swallow clicks, keys and shortcuts aimed at the window.
+
+    Disabling the widgets instead would grey everything out on every auto-write click and
+    drop the keyboard focus.  The status bar (Stop after transfer) stays usable.
+    Releases pass: a button pressed before the transfer must see its release, or a held
+    [+] keeps repeating.  A click it completes is ignored by run() and _submit() while busy.
+    """
+    INPUT = {QtCore.QEvent.MouseButtonPress, QtCore.QEvent.MouseButtonDblClick,
+             QtCore.QEvent.KeyPress, QtCore.QEvent.ContextMenu}
+
+    def __init__(self, *roots):
+        super().__init__()
+        self.roots = roots
+
+    def eventFilter(self, obj, e):
+        t = e.type()
+        if t == QtCore.QEvent.Shortcut:
+            return True
+        if t in self.INPUT and isinstance(obj, QtWidgets.QWidget):
+            return any(r is obj or r.isAncestorOf(obj) for r in self.roots)
+        return False
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -31,12 +57,21 @@ class MainWindow(QtWidgets.QMainWindow):
                              clock_khz=self.settings.value('clock_khz', 1000, type=int),
                              voltage=float(self.settings.value('voltage', 2.5)))
         self.s = m.Session(self.links)
+        self._closing = False
+        self._closed = False
+        self.runner = None
         self._insp_key = None
+        self._busy_shown = False
+        self._busy_timer = QtCore.QTimer(self, singleShot=True, interval=300, timeout=self._show_busy)
         self._build()
+        self.blocker = InputBlocker(self.centralWidget(), self.menuBar(), self.links_panel)
         self.s.subscribe(self.on_change)
         start = path or self.settings.value('last_path', '', type=str)
         if not (start and os.path.exists(start) and self.open_path(start, quiet=not path)):
             self.s.load(m.blank_profile(), status='New profile · 64 registers · connect a link and press Read all')
+        self.runner = IoRunner(self)
+        self.runner.finished.connect(self._job_done)
+        QtWidgets.QApplication.instance().aboutToQuit.connect(self.runner.application_quitting)
 
     # ------------------------------------------------------------ layout
     def _build(self):
@@ -49,9 +84,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(central)
 
         # header: links, auto-write, read / write everything
-        header = QtWidgets.QFrame()
+        header = self.header = QtWidgets.QFrame()
         header.setObjectName('Header')
-        header.setFixedHeight(56)
+        header.setFixedHeight(64)
         hl = QtWidgets.QHBoxLayout(header)
         hl.setContentsMargins(18, 0, 18, 0)
         hl.setSpacing(10)
@@ -59,6 +94,11 @@ class MainWindow(QtWidgets.QMainWindow):
         title.setStyleSheet('font-size:12pt; font-weight:600;')
         hl.addWidget(title)
         hl.addSpacing(12)
+        self.ni_status = label('NI USB-8452 · NOT CONNECTED')
+        self.ni_status.setObjectName('NiStatus')
+        hl.addWidget(self.ni_status)
+        self.ni_connect_btn = button('Connect NI', lambda: self.toggle_link(self.links.get('ni')))
+        hl.addWidget(self.ni_connect_btn)
         self.links_btn = LinksButton(self.links)
         self.links_btn.setToolTip('Links: connect the NI adapter or Pico W boards')
         self.links_btn.clicked.connect(self.show_links)
@@ -85,13 +125,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.prof_label = label('')
         self.prof_label.setStyleSheet('font-weight:600;')
         sl.addWidget(self.prof_label)
-        open_btn = QtWidgets.QToolButton()
-        open_btn.setObjectName('FileBtn')
-        open_btn.setText('File  ▾')
-        open_btn.setCursor(Qt.PointingHandCursor)
-        open_btn.setPopupMode(QtWidgets.QToolButton.InstantPopup)
-        open_btn.setMenu(self._file_menu(QtWidgets.QMenu(self)))
-        sl.addWidget(open_btn)
         sl.addStretch(1)
         self.chip_bar = QtWidgets.QWidget()
         self.chip_lay = QtWidgets.QHBoxLayout(self.chip_bar)
@@ -130,10 +163,10 @@ class MainWindow(QtWidgets.QMainWindow):
         cl.setContentsMargins(18, 12, 12, 8)
         cl.setSpacing(8)
         heading = label('Register array', 'Title')
-        self.meta = label('', 'Muted')
+        self.meta = label('', 'Muted', wrap=True)
         legend = label('<span style="color:#1D4E89">■</span> 1 &nbsp; <span style="color:#D3CFC5">■</span> 0 &nbsp; '
                        '<span style="color:#C8671F">●</span> unsent &nbsp; <b>≠</b> chips differ &nbsp; '
-                       '<span style="color:#BDB8AC">- - -</span> click to type', 'Muted')
+                       '<span style="color:#BDB8AC">- - -</span> click to type', 'Muted', wrap=True)
         self.tiles = TileGrid(self.s, self.run, scale=self.settings.value('tile_scale', 1.0, type=float))
         self.zoom_label = label('', 'Muted', mono_pt=8.5)
         self.zoom_label.setFixedWidth(40)
@@ -145,7 +178,11 @@ class MainWindow(QtWidgets.QMainWindow):
             b.setFixedSize(26, 26)
         self.tiles.scaleChanged.connect(self._scale_changed)
         self._scale_changed(self.tiles.k, save=False)
-        cl.addWidget(hbox(heading, 10, self.meta, None, legend, 12, zoom_out, self.zoom_label, zoom_in, spacing=6))
+        cl.addWidget(hbox(heading, None, zoom_out, self.zoom_label, zoom_in, spacing=6))
+        meta_row = hbox(self.meta, legend, spacing=8)
+        meta_row.layout().setStretch(0, 2)
+        meta_row.layout().setStretch(1, 3)
+        cl.addWidget(meta_row)
         self.banner = QtWidgets.QFrame()
         self.banner.setObjectName('Banner')
         bnl = QtWidgets.QHBoxLayout(self.banner)
@@ -178,11 +215,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.insp_stack = QtWidgets.QStackedWidget()
         self.reg_insp = RegisterInspector(self.s, self.run)
         self.watch_insp = WatchInspector(self.s, self.run)
+        self.group_insp = RegisterGroupInspector(self.s, self)
         self.insp_stack.addWidget(self.reg_insp)
         self.insp_stack.addWidget(self.watch_insp)
+        self.insp_stack.addWidget(self.group_insp)
         il.addWidget(self.insp_stack)
         il.addStretch(1)
-        insp_scroll = QtWidgets.QScrollArea()
+        insp_scroll = self.insp_scroll = QtWidgets.QScrollArea()
         insp_scroll.setWidgetResizable(True)
         insp_scroll.setWidget(insp)
         insp_scroll.setFixedWidth(356)
@@ -196,19 +235,81 @@ class MainWindow(QtWidgets.QMainWindow):
         last.setStyleSheet('font-weight:600; padding-left:8px;')
         self.statusBar().addWidget(last)
         self.statusBar().addWidget(self.status_text, 1)
+        self.cancel_btn = button('Stop after transfer', self.cancel_io)
+        self.cancel_btn.hide()
+        self.statusBar().addPermanentWidget(self.cancel_btn)
         self.statusBar().setSizeGripEnabled(False)
 
         self.links_panel = LinksPanel(self)
         self.links_panel.closed.connect(lambda: self.links_btn.setChecked(False))
 
-        # No menu bar: File lives in the sub bar, links in the header.  Keys still work window-wide.
-        for keys, slot in (('Ctrl+L', self.show_links), ('Ctrl+1', lambda: self.set_view(0)),
-                           ('Ctrl+2', lambda: self.set_view(1)),
-                           ('Ctrl+=', lambda: self.tiles.set_scale(self.tiles.k + 0.1)),
+        self._build_menu()
+        for keys, slot in (('Ctrl+=', lambda: self.tiles.set_scale(self.tiles.k + 0.1)),
                            ('Ctrl++', lambda: self.tiles.set_scale(self.tiles.k + 0.1)),
                            ('Ctrl+-', lambda: self.tiles.set_scale(self.tiles.k - 0.1)),
                            ('Ctrl+0', lambda: self.tiles.set_scale(1.0))):
             QtWidgets.QShortcut(QtGui.QKeySequence(keys), self, activated=slot)
+
+    def _build_menu(self):
+        bar = self.menuBar()
+        self._file_menu(bar.addMenu('&File'))
+        def action(menu, text, slot, shortcut=None):
+            a = menu.addAction(text, slot)
+            if shortcut:
+                a.setShortcut(shortcut)
+            return a
+        connection = bar.addMenu('&Connection')
+        action(connection, 'Manage links…', self.show_links, 'Ctrl+L')
+        self.ni_action = action(connection, 'Connect NI', lambda: self.toggle_link(self.links.get('ni')))
+        action(connection, 'Discover Pico', self.discover)
+        connection.addSeparator()
+        self.sim_action = connection.addAction('Simulate hardware')
+        self.sim_action.setCheckable(True)
+        self.sim_action.triggered.connect(self.set_simulate)
+        registers = bar.addMenu('&Registers')
+        action(registers, 'Read all chips', lambda: self.run(self.s.read_all), 'F5')
+        action(registers, 'Write pending changes', lambda: self.run(self.s.write_all), 'F9')
+        registers.addSeparator()
+        action(registers, 'Pick bits / exit picking', self.s.toggle_pick, 'Ctrl+P')
+        self.exit_pick_action = action(registers, 'Exit picking', self.s.cancel_pick, 'Esc')
+        registers.addSeparator()
+        action(registers, 'New register group…', self.new_group, 'Ctrl+G')
+        self.edit_group_action = action(registers, 'Edit selected group…', self.edit_group)
+        self.read_group_action = action(registers, 'Read selected group', self.read_selected_group, 'F6')
+        self.write_group_action = action(registers, 'Write selected group', self.write_selected_group, 'F7')
+        view = bar.addMenu('&View')
+        action(view, 'Register tiles', lambda: self.set_view(0), 'Ctrl+1')
+        action(view, 'Bits overview', lambda: self.set_view(1), 'Ctrl+2')
+
+    def new_group(self):
+        self.s.cancel_pick()
+        self._group_dialog()
+
+    def edit_group(self):
+        if self.s.sel[0] == 'group':
+            self._group_dialog(self.s.sel[1])
+
+    def _group_dialog(self, gi=None):
+        dialog = RegisterGroupDialog(self.s, self, gi)
+        try:
+            dialog.exec_()
+        finally:
+            dialog.deleteLater()
+
+    def delete_group(self):
+        if self.s.sel[0] == 'group':
+            gi = self.s.sel[1]
+            if QtWidgets.QMessageBox.question(self, 'Delete group', 'Delete group %s?' %
+                    self.s.profile.groups[gi].name) == QtWidgets.QMessageBox.Yes:
+                self.s.delete_group(gi)
+
+    def read_selected_group(self):
+        if self.s.sel[0] == 'group':
+            self.run(self.s.read_group, self.s.sel[1], self.group_insp.scope.isChecked())
+
+    def write_selected_group(self):
+        if self.s.sel[0] == 'group':
+            self.run(self.s.write_group, self.s.sel[1], self.group_insp.scope.isChecked())
 
     def _scale_changed(self, k, save=True):
         self.zoom_label.setText('%d%%' % round(k * 100))
@@ -237,11 +338,16 @@ class MainWindow(QtWidgets.QMainWindow):
         s = self.s
         if s.profile is None:
             return
+        if kinds == {'status'}:
+            self.status_text.setText(s.status)
+            return
         if 'profile' in kinds:
             self.prof_label.setText(s.profile.name)
             self.setWindowTitle('SPI Control — %s' % s.profile.name)
             self._insp_key = None
-            kinds = kinds | {'links', 'watches', 'snapshots', 'layout'}
+            self.group_insp.gi = None
+            self.group_insp.scope.setChecked(False)
+            kinds = kinds | {'links', 'watches', 'groups', 'snapshots', 'layout'}
         if 'layout' in kinds:
             self.tiles.relayout()
             self.bitsmap.relayout()
@@ -261,7 +367,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.banner_text.setText('%s hangs on %s, which is not connected. You can still edit; changes wait '
                                      'until it is back.' % (s.profile.chips[k].label, link.name if link else s.profile.chips[k].link))
         self.rail.refresh(kinds | {'values'})
-        self.pick_panel.refresh()
+        if kinds & {'pick', 'profile'}:
+            self.pick_panel.refresh()
+            self.insp_stack.setVisible(s.pick is None)
+            if s.pick is not None:
+                self.set_view(0)
+                self.insp_scroll.verticalScrollBar().setValue(0)
         self._refresh_inspector(kinds)
         self.status_text.setText(s.status)
         if 'links' in kinds and self.links_panel.isVisible():
@@ -269,6 +380,25 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _refresh_header(self):
         s = self.s
+        ni = self.links.get('ni')
+        used = {c.link for c in s.profile.chips}
+        connected = sum(bool(self.links.get(x) and self.links.get(x).connected) for x in used)
+        state = 'simulation' if self.links.simulate else 'online' if connected == len(used) else 'partial' if connected else 'offline'
+        set_prop(self.header, 'connectionState', state)
+        ni_text = ('SIMULATED ONLINE' if ni.connected else 'SIMULATOR OFFLINE') if self.links.simulate else (
+                   'CONNECTED' if ni.connected else 'NOT CONNECTED')
+        self.ni_status.setText('●  NI USB-8452\n%s' % ni_text)
+        self.ni_status.setToolTip('Simulation mode: no physical NI connection' if self.links.simulate else
+                                 'NI USB-8452 hardware connection status')
+        set_prop(self.ni_status, 'online', ni.connected)
+        self.ni_connect_btn.setText('Disconnect NI' if ni.connected else 'Connect NI')
+        self.ni_action.setText(self.ni_connect_btn.text())
+        self.sim_action.setChecked(self.links.simulate)
+        self.exit_pick_action.setEnabled(s.pick is not None)
+        group = s.sel[0] == 'group'
+        self.edit_group_action.setEnabled(group)
+        self.read_group_action.setEnabled(group)
+        self.write_group_action.setEnabled(group)
         on = s.pending_count(online_only=True)
         allp = s.pending_count()
         self.write_btn.setText('Write %d register%s' % (on, '' if on == 1 else 's') if on else
@@ -302,7 +432,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _refresh_inspector(self, kinds):
         s = self.s
         kind, n = s.sel
-        if kind == 'watch' and n < len(s.profile.watches):
+        if kind == 'group' and n < len(s.profile.groups):
+            self.insp_stack.setCurrentWidget(self.group_insp)
+            self._insp_key = ('g', n)
+            self.group_insp.show_group(n)
+        elif kind == 'watch' and n < len(s.profile.watches):
             self.insp_stack.setCurrentWidget(self.watch_insp)
             key = ('w', n, id(s.profile.watches[n]))
             if key != self._insp_key or kinds & {'profile', 'watches'}:
@@ -325,16 +459,86 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------ actions
     def run(self, fn, *args):
         """Call a session or link operation; show link errors instead of crashing."""
+        if self._closing or (self.runner is not None and self.runner.busy):
+            return None
+        if getattr(fn, '__self__', None) is self.s:
+            name = fn.__name__
+            io_methods = {'read_one', 'write_one', 'read_all', 'write_all', 'reset_chips',
+                          'read_watch', 'write_watch', 'read_group', 'write_group'}
+            auto_methods = {'set_value', 'set_field', 'toggle_bit', 'type_value', 'copy_to_all',
+                            'set_watch', 'type_watch', 'toggle_watch_bit'}
+            if name in io_methods or (self.s.auto and name in auto_methods):
+                if name in ('type_value', 'type_watch'):
+                    v, err = (m.parse_value(args[1], self.s.reg(args[0]).full) if name == 'type_value'
+                              else m.parse_watch_value(args[1], self.s.profile.watches[args[0]]))
+                    if err:
+                        self.s.say(err)
+                        return err
+                    if v is None:
+                        return None             # nothing typed: no job to run
+                self._submit('session', name, args)
+                return None
         try:
             return fn(*args)
-        except LinkError as e:
-            self.s.say('Error: %s' % e)
-            QtWidgets.QMessageBox.critical(self, 'SPI Error', str(e))
         except Exception as e:
             traceback.print_exc()
-            self.s.say('Error: %s' % e)
-            QtWidgets.QMessageBox.critical(self, 'Error', '%s: %s' % (type(e).__name__, e))
+            self._show_error(e)
         return None
+
+    def _show_error(self, error):
+        self.s.say('Error: %s' % error)
+        QtWidgets.QMessageBox.critical(self, 'SPI Error' if isinstance(error, LinkError) else 'Error', str(error))
+
+    def _submit(self, scope, method, args=(), callback=None):
+        if self.runner.busy:
+            return
+        self.runner.submit(self.s, scope, method, args, callback)
+        QtWidgets.QApplication.instance().installEventFilter(self.blocker)
+        self.cancel_btn.setEnabled(True)
+        if self._closing:
+            self.status_text.setText('Closing connections…')
+        else:
+            self._busy_timer.start()        # a quick transfer shows nothing at all
+
+    def _show_busy(self):
+        if self.runner.busy and not self._busy_shown:
+            self._busy_shown = True
+            self.cancel_btn.setVisible(not self._closing)
+            self.status_text.setText('Working…')
+            QtWidgets.QApplication.setOverrideCursor(Qt.BusyCursor)
+
+    def cancel_io(self):
+        if self.runner is not None:
+            self.runner.cancel()
+            self.cancel_btn.setEnabled(False)
+            self.status_text.setText('Waiting for the current transfer to finish…')
+
+    def _job_done(self, job):
+        self.s.accept_io(job.session)
+        QtWidgets.QApplication.instance().removeEventFilter(self.blocker)
+        self._busy_timer.stop()
+        if self._busy_shown:
+            self._busy_shown = False
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self._refresh_header()
+        self.cancel_btn.hide()
+        if job.scope == 'close':
+            if job.error:
+                print(job.trace, file=sys.stderr)
+            self.runner.shutdown()
+            self._closed = True
+            self.close()
+            return
+        if self._closing:
+            self._submit('close', '')
+            return
+        if isinstance(job.error, m.OperationCancelled):
+            self.s.say(str(job.error))
+        elif job.error is not None:
+            print(job.trace, file=sys.stderr)
+            self._show_error(job.error)
+        elif job.callback is not None:
+            job.callback(job.result)
 
     def set_view(self, n):
         self.stack.setCurrentIndex(n)
@@ -350,15 +554,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.links_panel.show()
 
     def toggle_link(self, link):
-        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            self.run(link.disconnect if link.connected else link.connect)
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
-        chips = [c.label for c in self.s.profile.chips if c.link == link.id]
-        self.s.say('%s %s%s' % (link.name, 'connected' if link.connected else 'disconnected',
-                                ' · %s %s' % (', '.join(chips), 'online' if link.connected else 'offline') if chips else ''))
-        self.s.emit('links')
+        if link.connected:
+            self._submit(link.id, 'disconnect', callback=lambda _r: self.s.say('%s disconnected' % link.name))
+        else:
+            # A Pico that moved to another address is found again by name.
+            self._submit('links', 'connect_link', (link.id,), callback=lambda l: self.s.say(
+                '%s connected%s' % (l.name, ' at ' + l.addr if l.kind == 'pico' and l.addr else '')))
 
     def reconnect_current(self):
         link = self.s.chip_link(self.s.chip)
@@ -366,34 +567,30 @@ class MainWindow(QtWidgets.QMainWindow):
             self.toggle_link(link)
 
     def discover(self):
-        QtWidgets.QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            found = self.run(self.links.discover)
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
-        if found is not None:
+        def done(found):
             self.s.say('Discover on UDP 5006 · %d board%s answered' % (len(found), '' if len(found) == 1 else 's'))
-        self.s.emit('links')
-        self.show_links()
+            self.show_links()
+        self._submit('links', 'discover', callback=done)
 
     def connect_found(self, name):
-        link = self.run(self.links.connect_found, name)
-        if link is not None:
-            self.s.say('%s connected at %s' % (link.name, link.addr))
-        self.s.emit('links')
+        self._submit('links', 'connect_found', (name,), callback=lambda link:
+                     self.s.say('%s connected at %s' % (link.name, link.addr)))
 
     def set_simulate(self, on):
         if on == self.links.simulate:
             return
-        self.links.set_simulate(on)
-        self.settings.setValue('simulate', bool(on))
-        self.s.say('Simulated hardware %s · connect a link to use it' % ('on' if on else 'off'))
-        self.s.emit('links')
+        def done(_result):
+            self.settings.setValue('simulate', bool(on))
+            self.s.say('Simulated hardware %s · connect a link to use it' % ('on' if on else 'off'))
+        self._submit('links', 'set_simulate', (on,), done)
 
     def configure_links(self, clock_khz=None, voltage=None):
         self.links.configure_ni(clock_khz or self.links.clock_khz, voltage or self.links.voltage)
         self.settings.setValue('clock_khz', self.links.clock_khz)
         self.settings.setValue('voltage', self.links.voltage)
+        # Every unconnected row shows the same setting.  Rebuilt after the signal returns,
+        # since the combo box that sent it is replaced.
+        QtCore.QTimer.singleShot(0, self.links_panel.rebuild)
 
     # ------------------------------------------------------------ files
     def _dir(self):
@@ -405,6 +602,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.open_path(path)
 
     def open_path(self, path, quiet=False):
+        if self.runner is not None and (self.runner.busy or self._closing):
+            return False
         try:
             if path.lower().endswith('.json'):
                 profile, values = m.load_profile(path), None
@@ -416,6 +615,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 profile, values = m.profile_from_table(rows, name, path)
                 if shortcut is not None:
                     profile.watches += m.watches_from_shortcuts(rows, shortcut.to_dict('records'))
+            self.s.load(profile, values)
         except Exception as e:
             traceback.print_exc()
             if not quiet:
@@ -423,7 +623,6 @@ class MainWindow(QtWidgets.QMainWindow):
             return False
         self.settings.setValue('last_path', path)
         self.settings.setValue('last_dir', os.path.dirname(path))
-        self.s.load(profile, values)
         return True
 
     def save_profile_dialog(self):
@@ -431,35 +630,48 @@ class MainWindow(QtWidgets.QMainWindow):
         start = p.path if p.path.lower().endswith('.json') else os.path.join(self._dir(), p.name + '.profile.json')
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Save profile', start, 'Profile (*.json)')
         if path:
-            self.run(m.save_profile, p, path)
-            self.settings.setValue('last_path', path)
-            self.s.say('Saved profile %s' % os.path.basename(path))
+            try:
+                m.save_profile(p, path)
+            except Exception as e:
+                self._show_error(e)
+            else:
+                self.settings.setValue('last_path', path)
+                self.s.say('Saved profile %s' % os.path.basename(path))
 
     def save_values_dialog(self):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Save values', os.path.join(
             self._dir(), self.s.profile.name + '.values.json'), 'Values (*.json)')
         if path:
-            self.run(m.save_values, self.s, path)
-            self.s.say('Saved values to %s' % os.path.basename(path))
+            try:
+                m.save_values(self.s, path)
+            except Exception as e:
+                self._show_error(e)
+            else:
+                self.s.say('Saved values to %s' % os.path.basename(path))
 
     def load_values_dialog(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Load values', self._dir(), 'Values (*.json)')
         if path:
-            values = self.run(m.load_values, path)
-            if values is not None:
-                self.s.apply_values(values)
+            try:
+                self.s.apply_values(m.load_values(path))
+            except Exception as e:
+                self._show_error(e)
+            else:
                 self.s.say('Loaded %s as unsent changes' % os.path.basename(path))
                 self.s.emit('values')
 
     # ------------------------------------------------------------ shutdown
     def closeEvent(self, e):
-        for link in self.links.all():
-            if link.connected:
-                try:
-                    link.disconnect()
-                except Exception:
-                    traceback.print_exc()
-        super().closeEvent(e)
+        if self._closed or self.runner is None:
+            self.links_panel.close()
+            return super().closeEvent(e)
+        e.ignore()
+        self._closing = True
+        self.links_panel.hide()
+        if self.runner.busy:
+            self.cancel_io()
+        else:
+            self._submit('close', '')
 
     def excepthook(self, etype, value, tb):
         """Show unexpected errors instead of letting PyQt abort the process."""

@@ -6,15 +6,17 @@ ni845x_if.py and TCPclient.py; this module only manages connections.
 """
 import socket
 import time
+import copy
 from collections import OrderedDict
 
 from spi_model import CA
+import spi_protocol as wire
 
 CLOCKS_KHZ = [25, 32, 40, 50, 80, 100, 125, 160, 200, 250, 400, 500, 625, 800, 1000, 1250, 2500, 3125,
               4000, 5000, 6250, 10000, 12500, 20000, 25000, 33330, 50000]
 VOLTAGES = [3.3, 2.5, 1.8, 1.5, 1.2]
 DISCOVERY_PORT = 5006
-DISCOVERY_MESSAGE = b'DISCOVER_PICO'
+DISCOVERY_MESSAGE = wire.DISCOVERY_MESSAGE
 
 
 class LinkError(Exception):
@@ -61,22 +63,33 @@ class NiBackend:
         ni = ni845x_if.ni845x_if()
         if not ni.dll_flag:
             raise LinkError('NI-845x driver not found (Ni845x.dll).')
-        name = ni.ni845xFindDevice()
-        if ni.status_code != 0:
-            raise LinkError('No NI USB-8452 found.')
-        ni.ni845xOpen(name)
-        ni.ni845xSetIoVoltageLevel(int(round(self.voltage * 10)))
-        ni.ni845xSpiConfigurationOpen()
-        ni.ni845xSpiConfigurationSetClockRate(int(self.clock_khz))
-        ni.ni845xSpiConfigurationSetClockPolarity(0)
-        ni.ni845xSpiConfigurationSetClockPhase(0)
-        self.ni = ni
+        try:
+            name = ni.ni845xFindDevice()
+            if ni.status_code < 0 or not ni.number_found:
+                raise LinkError('No NI USB-8452 found.')
+            ni.ni845xOpen(name)
+            ni.ni845xSetIoVoltageLevel(int(round(self.voltage * 10)))
+            ni.ni845xSpiConfigurationOpen()
+            ni.ni845xSpiConfigurationSetClockRate(int(self.clock_khz))
+            ni.ni845xSpiConfigurationSetClockPolarity(0)
+            ni.ni845xSpiConfigurationSetClockPhase(0)
+            ni.ni845xCloseFindDeviceHandle()
+            self.ni = ni
+        except Exception as e:
+            for close in (ni.ni845xSpiConfigurationClose, ni.ni845xClose, ni.ni845xCloseFindDeviceHandle):
+                try:
+                    close()
+                except Exception:
+                    pass
+            raise LinkError('NI connection failed: %s' % e) from e
 
     def close(self):
         if self.ni is not None:
             try:
-                self.ni.ni845xSpiConfigurationClose()
-                self.ni.ni845xClose()
+                try:
+                    self.ni.ni845xSpiConfigurationClose()
+                finally:
+                    self.ni.ni845xClose()
             finally:
                 self.ni = None
 
@@ -114,29 +127,37 @@ class PicoBackend:
         self.port = port
         self.clock_khz = clock_khz
         self.client = None
+        self.asked_hz = None        # clock this connection asked for; clock_khz may change later
+        self.actual_hz = None       # SPI clock the board reports after its divider rounding
 
     def open(self):
         if not self.ip:
             raise LinkError('Pico %s has not been discovered yet. Use Discover first.' % self.name)
-        from TCPclient import TCPClient
+        from TCPclient import TCPTransport
+        sock = None
+        client = TCPTransport()
         try:
             sock = socket.create_connection((self.ip, self.port), timeout=5)
             sock.settimeout(5)
-            sock.send(str(self.clock_khz).encode())
-        except OSError as e:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)    # small request/reply frames
+            client.connections[self.name] = sock
+            asked = int(self.clock_khz) * 1000
+            actual = client.configure(self.name, asked)
+        except (OSError, ValueError) as e:
+            if sock is not None:
+                sock.close()
             raise LinkError('Cannot connect to Pico %s at %s:%s (%s).' % (self.name, self.ip, self.port, e))
-        self.client = TCPClient()
-        self.client.connections[self.name] = sock
+        self.client = client
+        self.asked_hz = asked
+        self.actual_hz = actual or None
 
     def close(self):
+        self.asked_hz = self.actual_hz = None
         if self.client is not None:
             sock = self.client.connections.pop(self.name, None)
             self.client = None
             if sock is not None:
-                try:
-                    sock.send(b'')
-                finally:
-                    sock.close()
+                sock.close()
 
     def _call(self, fn, *args):
         try:
@@ -171,56 +192,70 @@ class Link:
         self.backend = backend
         self.addr = addr            # shown in the links panel
         self.connected = False
+        self.changed = lambda _id, forget=False: None
 
     def connect(self):
+        if self.connected:
+            return
         self.backend.open()
         self.connected = True
+        self.changed(self.id)
 
     def disconnect(self):
         try:
             self.backend.close()
         finally:
             self.connected = False
+            self.changed(self.id)
 
     def _check(self):
         if not self.connected:
             raise LinkError('%s is not connected.' % self.name)
 
     def read(self, chip, reg, protocol):
-        self._check()
-        return self.backend.read(chip, reg, protocol) & reg.full
+        return self._transfer(self.backend.read, chip, reg, protocol) & reg.full
 
     def write(self, chip, reg, value, protocol):
-        self._check()
-        self.backend.write(chip, reg, value & reg.full, protocol)
+        self._transfer(self.backend.write, chip, reg, value & reg.full, protocol)
 
     def reset(self, chip, protocol):
+        self._transfer(self.backend.reset, chip, protocol)
+
+    def _transfer(self, fn, *args):
         self._check()
-        self.backend.reset(chip, protocol)
+        try:
+            return fn(*args)
+        except Exception:
+            # Never retry an uncertain write. Reconnect before the next transfer.
+            try:
+                self.disconnect()
+            except Exception:
+                pass
+            raise
 
 
 def discover_picos(timeout=1.5):
-    """Broadcast DISCOVER_PICO and collect every reply ('name_port') until the timeout."""
+    """Discover only boards speaking the framed v2 protocol."""
     found = OrderedDict()
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
     try:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         s.settimeout(0.25)
         s.sendto(DISCOVERY_MESSAGE, ('255.255.255.255', DISCOVERY_PORT))
-        end = time.time() + timeout
-        while time.time() < end:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
             try:
                 raw, addr = s.recvfrom(1024)
             except socket.timeout:
                 continue
             try:
-                name, port = raw.decode(errors='replace').rsplit('_', 1)
-                found[name] = (addr[0], int(port))
+                name, port = wire.parse_discovery(raw)
+                found[(name, addr[0])] = port           # boards sharing a name all stay visible
             except ValueError:
                 continue
     finally:
         s.close()
-    return [(name, ip, port) for name, (ip, port) in found.items()]
+    return [(name, ip, port) for (name, ip), port in found.items()]
 
 
 class LinkSet:
@@ -231,6 +266,7 @@ class LinkSet:
         self.clock_khz = clock_khz
         self.voltage = voltage
         self.links = OrderedDict()
+        self._subs = []
         self.found = []             # [(name, ip, port)] from the last discovery, not connected yet
         self.add(Link('ni', 'NI USB-8452', 'NI', 'ni', self._backend('ni')))
 
@@ -242,8 +278,37 @@ class LinkSet:
         return PicoBackend(name, ip, port, self.clock_khz)
 
     def add(self, link):
+        link.changed = self._changed
         self.links[link.id] = link
         return link
+
+    def subscribe(self, fn):
+        self._subs.append(fn)
+
+    def _changed(self, link_id, forget=False):
+        """forget: what the chips were seen to hold no longer applies (simulation switched)."""
+        for fn in list(self._subs):
+            fn(link_id, forget)
+
+    def fork(self):
+        """Copy metadata for a single worker job; only that worker may use backends."""
+        other = copy.copy(self)
+        other.links, other._subs = OrderedDict(), []
+        other.found = list(self.found)
+        for link in self.all():
+            other.add(copy.copy(link))
+        return other
+
+    def accept(self, other):
+        """Publish finished worker metadata on the GUI thread, preserving link identities."""
+        self.simulate, self.clock_khz, self.voltage = other.simulate, other.clock_khz, other.voltage
+        self.found = list(other.found)
+        for result in other.all():
+            link = self.get(result.id)
+            if link is None:
+                self.add(copy.copy(result))
+            else:
+                link.backend, link.connected, link.addr = result.backend, result.connected, result.addr
 
     def get(self, link_id):
         return self.links.get(link_id)
@@ -269,10 +334,13 @@ class LinkSet:
         self.simulate = bool(on)
         for link in self.links.values():
             if link.kind == 'pico':
-                b = link.backend
-                link.backend = self._backend('pico', link.short, getattr(b, 'ip', None), getattr(b, 'port', None))
+                # Addresses do not carry across: a simulated board has none, and a real address
+                # may be stale by the time simulation ends.  Connect finds the board by name.
+                link.backend = self._backend('pico', link.short)
+                link.addr = ''
             elif link.kind == 'ni':
                 link.backend = self._backend('ni')
+            self._changed(link.id, forget=True)
 
     def configure_ni(self, clock_khz, voltage):
         self.clock_khz = clock_khz
@@ -292,12 +360,26 @@ class LinkSet:
         self.found = []
         for name, ip, port in replies:
             link = self.links.get('pico:' + name)
-            if link is not None and link.connected:
+            if link is not None and link.connected and link.addr == '%s:%d' % (ip, port):
                 continue
             self.found.append((name, ip, port))
         return list(self.found)
 
+    def name_conflicts(self):
+        """{name: [addresses]} for names answered by more than one board (found or connected)."""
+        seen = OrderedDict()
+        for link in self.all():
+            if link.kind == 'pico' and link.connected:
+                seen.setdefault(link.short, []).append(link.addr)
+        for name, ip, port in self.found:
+            seen.setdefault(name, []).append('%s:%d' % (ip, port))
+        return OrderedDict((n, a) for n, a in seen.items() if len(a) > 1)
+
     def connect_found(self, name):
+        clash = self.name_conflicts().get(name)
+        if clash:
+            raise LinkError('%d boards answer as Pico %s (%s). Chips are routed by this name: give each '
+                            'board its own NUM in main.py.' % (len(clash), name, ', '.join(clash)))
         for n, ip, port in self.found:
             if n == name:
                 link = self.ensure('pico:' + name)
@@ -308,3 +390,20 @@ class LinkSet:
                 self.found = [x for x in self.found if x[0] != name]
                 return link
         raise LinkError('Pico %s was not found by the last Discover.' % name)
+
+    def connect_link(self, link_id):
+        """Connect; a Pico that does not answer at its last address is looked up by name once."""
+        link = self.get(link_id)
+        try:
+            link.connect()
+        except LinkError as e:
+            if link.kind != 'pico' or self.simulate:
+                raise
+            first = '%s ' % e if getattr(link.backend, 'ip', None) else ''
+        else:
+            return link
+        # It may have rebooted with a new address, or was never discovered in this session.
+        self.discover()
+        if not any(x[0] == link.short for x in self.found):
+            raise LinkError('%sDiscover found no board named %s.' % (first, link.short))
+        return self.connect_found(link.short)

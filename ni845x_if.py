@@ -116,6 +116,7 @@ class ni845x_if:
         # Pass the buffer itself, not byref(): a char array already marshals as
         # the char* the API expects, and that is what the declared argtype takes.
         self.status_code = self.i2c.ni845xFindDevice(self.first_device, c.byref(self.find_device_handle), c.byref(number_found))
+        self.number_found = number_found.value
         print("returnValue ni845xFindDevice", self.status_code)
         print("First DeviceName:\n", str(self.first_device.value))
         #print("Number Found: ", number_found[0])
@@ -134,7 +135,8 @@ class ni845x_if:
         else:
             self.device_handle = c.c_uint32(0)
 
-        returnValue = self.i2c.ni845xOpen(self.first_device, c.byref(self.device_handle))
+        returnValue = self.i2c.ni845xOpen(resource_name, c.byref(self.device_handle))
+        self._check(returnValue, 'Open device')
         print("self.device_handle", hex((self.device_handle.value)))
         print("Return values of ni845xOpen: ", hex(returnValue))
         #print("Return values of ni845xOpen: ", returnValue)
@@ -147,10 +149,11 @@ class ni845x_if:
         :return: None
         """
 
+        if not self.find_device_handle:
+            return
         self.status_code = self.i2c.ni845xCloseFindDeviceHandle(self.find_device_handle)
-        #print("returnValue", self.status_code)
-        #print("Running StatusToString")
-        self.ni845xStatusToString(self.status_code)
+        self.find_device_handle = None
+        self._check(self.status_code, 'Close device search')
 
     def ni845xStatusToString(self, status_code):
         """
@@ -170,8 +173,11 @@ class ni845x_if:
         Calls the NI USB-8452 C API function ni845xClose whose prototype is
         :return: None
         """
-        print("self.device_handle.value",self.device_handle.value)
+        if not self.device_handle:
+            return
         returnValue = self.i2c.ni845xClose(self.device_handle)
+        self.device_handle = 0
+        self._check(returnValue, 'Close device')
         print("Return values of ni845xClose: ", returnValue)
 
     def  ni845xSetIoVoltageLevel(self, VoltageLevel=25):
@@ -182,6 +188,7 @@ class ni845x_if:
         """
         outlevel = c.c_uint8(VoltageLevel)
         returnValue = self.i2c.ni845xSetIoVoltageLevel(self.device_handle, outlevel)
+        self._check(returnValue, 'Set IO voltage')
         print("self.device_handle", self.device_handle.value)
         print("Return values of ni845xSetIoVoltageLevel: ", returnValue)
         
@@ -197,6 +204,7 @@ class ni845x_if:
             self.spi_handle = c.c_uint32(0)
 
         returnValue = self.i2c.ni845xSpiConfigurationOpen(c.byref(self.spi_handle))
+        self._check(returnValue, 'Open SPI configuration')
         print("self.spi_handle", self.spi_handle)
         print("Return values of ni845xSpiConfigurationOpen: ", returnValue)
 
@@ -207,7 +215,11 @@ class ni845x_if:
         void ni845xSpiConfigurationClose  (NiHandle DeviceHandle);
         :return:None
         """
+        if not self.spi_handle:
+            return
         returnValue = self.i2c.ni845xSpiConfigurationClose(self.spi_handle)
+        self.spi_handle = 0
+        self._check(returnValue, 'Close SPI configuration')
 
 
     def  ni845xSpiConfigurationSetChipSelect (self, ChipSelect=0):
@@ -218,6 +230,7 @@ class ni845x_if:
         """
         cs = c.c_uint32(ChipSelect)
         returnValue = self.i2c.ni845xSpiConfigurationSetChipSelect(self.spi_handle, cs)
+        self._check(returnValue, 'Set chip select')
         print("ChipSelect", cs)
         print("Return values of ni845xSpiConfigurationSetChipSelect: ", returnValue)
 
@@ -231,6 +244,7 @@ class ni845x_if:
         """
         cr = c.c_uint16(ClockRate)
         returnValue = self.i2c.ni845xSpiConfigurationSetClockRate(self.spi_handle, cr)
+        self._check(returnValue, 'Set clock rate')
         print("ClockRate", cr)
         print("Return values of ni845xSpiConfigurationSetClockRate: ", returnValue)
 
@@ -242,6 +256,7 @@ class ni845x_if:
         """
         cr = c.c_uint16(NumBitsPerSample)
         returnValue = self.i2c.ni845xSpiConfigurationSetNumBitsPerSample(self.spi_handle, cr)
+        self._check(returnValue, 'Set sample width')
 
 
     def  ni845xSpiConfigurationSetClockPolarity(self, ClockPolarity):
@@ -252,6 +267,7 @@ class ni845x_if:
         """
         cp = c.c_int32(ClockPolarity)
         returnValue = self.i2c.ni845xSpiConfigurationSetClockPolarity(self.spi_handle, cp)
+        self._check(returnValue, 'Set clock polarity')
         print("ClockPolarity", cp)
         print("Return values of ni845xSpiConfigurationSetClockPolarity: ", returnValue)
 
@@ -264,6 +280,7 @@ class ni845x_if:
         """
         cp = c.c_int32(ClockPhase)
         returnValue = self.i2c.ni845xSpiConfigurationSetClockPhase(self.spi_handle, cp)
+        self._check(returnValue, 'Set clock phase')
         print("ClockPhase", cp)
         print("Return values of ni845xSpiConfigurationSetClockPhase: ", returnValue)
 
@@ -278,17 +295,20 @@ class ni845x_if:
         wsize = c.c_uint32(write_bytes)
         wbuf = (c.c_uint8*write_bytes)(*WriteData)
         rsize = c.c_uint32(ReadBytes)
-        rbuf = (c.c_uint8*ReadBytes)(*list())
+        # SPI is full duplex: the driver stores one byte per byte written, whatever ReadBytes says.
+        rbuf = (c.c_uint8*max(ReadBytes, write_bytes))()
 
         status = self.i2c.ni845xSpiConfigurationSetChipSelect(self.spi_handle, cs)
         self._check(status, "Chip select")
         status = self.i2c.ni845xSpiWriteRead(self.device_handle, self.spi_handle, wsize,
-                                             c.byref(wbuf), c.byref(rsize), c.byref(rbuf))
+                                             wbuf, c.byref(rsize), rbuf)
         # On error the transfer did not happen and rbuf still holds zeros --
         # returning it would show fake register values in the table.
         self._check(status, "SPI transfer")
 
-        read_data = [rbuf[i] for i in range(ReadBytes)]
+        if rsize.value < min(write_bytes, ReadBytes):
+            raise Ni845xError(-1, 'Incomplete SPI reply: %d bytes.' % rsize.value)
+        read_data = [rbuf[i] for i in range(min(rsize.value, ReadBytes))]
         return read_data
 
     def spi_read(self, cs, add, size):
@@ -330,7 +350,7 @@ class ni845x_if:
         else:
             write_data = write_data + [int(data / 128), (data * 2) % 256]
         print(write_data)
-        self.SpiWriteRead(cs, write_data, 5)
+        self.SpiWriteRead(cs, write_data, len(write_data))
 
     def read_reg(self, cs, caddr, addr, read_num=1):
         """
@@ -347,7 +367,7 @@ class ni845x_if:
         read_data_list = []
         for _ in range(read_num):
             read_data_list.append((raw_data[2*_]%16)*(2**7) + int(raw_data[2*_+1]/2))
-        return read_data_list[0]
+        return read_data_list[0] if read_num == 1 else read_data_list
 
     def spi_reset(self, cs):
         cmd = 7

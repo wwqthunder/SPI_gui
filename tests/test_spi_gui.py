@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -13,16 +14,27 @@ from PyQt5 import QtCore, QtTest, QtWidgets   # noqa: E402
 from PyQt5.QtCore import Qt                    # noqa: E402
 
 APP = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+from qt_test_support import prepare_fonts
+prepare_fonts(APP)
 
 import SpiControl                               # noqa: E402
 from spi_widgets import QSS                     # noqa: E402
 
 ERRORS = []
+FIXTURES = os.path.join(ROOT, 'tests', 'fixtures')
 
 
 def pump(n=3):
     for _ in range(n):
         APP.processEvents()
+    # A GUI action is asynchronous. Wait for the published result, not a fixed sleep.
+    end = time.monotonic() + 10
+    while any(w.runner is not None and w.runner.busy for w in APP.topLevelWidgets()
+              if isinstance(w, SpiControl.MainWindow)):
+        if time.monotonic() > end:
+            raise AssertionError('IO worker did not finish')
+        QtTest.QTest.qWait(1)
+    APP.processEvents()
 
 
 def click(widget, rect):
@@ -30,6 +42,7 @@ def click(widget, rect):
     pump()
 
 
+@unittest.skipUnless(os.path.isdir(FIXTURES), 'lab tables are kept out of the repository')
 class GuiSmoke(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -37,10 +50,11 @@ class GuiSmoke(unittest.TestCase):
         sys.excepthook = lambda t, v, tb: ERRORS.append('%s: %s' % (t.__name__, v))
         QtWidgets.QMessageBox.critical = staticmethod(lambda *a, **k: ERRORS.append('dialog: %s' % (a[2],)))
         QtWidgets.QMessageBox.question = staticmethod(lambda *a, **k: QtWidgets.QMessageBox.Yes)
-        cls.win = SpiControl.MainWindow(os.path.join(ROOT, '1020.csv'))
+        cls.win = SpiControl.MainWindow(os.path.join(FIXTURES, '1020.csv'))
         cls.win.resize(1440, 900)
         cls.win.show()
         cls.win.set_simulate(True)
+        pump()
         cls.win.toggle_link(cls.win.links.get('ni'))
         pump(5)
 
@@ -143,7 +157,7 @@ class GuiSmoke(unittest.TestCase):
 
     def test_4_fband_links_offline(self):
         win, s = self.win, self.win.s
-        self.assertTrue(win.open_path(os.path.join(ROOT, '202105TO_Fband_WB_TX_only_v1_TX1_TX2_TX3_TX4_0deg.csv')))
+        self.assertTrue(win.open_path(os.path.join(FIXTURES, 'fband.csv')))
         pump()
         self.assertEqual(len(win.chip_group.buttons()), 4)
         self.assertEqual(len(win.tiles.geo), 87)
@@ -175,7 +189,7 @@ class GuiSmoke(unittest.TestCase):
 
     def test_6_tile_size(self):
         win, s = self.win, self.win.s
-        self.assertTrue(win.open_path(os.path.join(ROOT, '202105TO_Fband_WB_TX_only_v1_TX1_TX2_TX3_TX4_0deg.csv')))
+        self.assertTrue(win.open_path(os.path.join(FIXTURES, 'fband.csv')))
         pump()
         grid = win.tiles
         grid.set_scale(1.0)
@@ -202,12 +216,13 @@ class GuiSmoke(unittest.TestCase):
     def test_5_styled_controls(self):
         from spi_widgets import Combo, Stepper, Switch
         win, s = self.win, self.win.s
-        self.assertTrue(win.open_path(os.path.join(ROOT, '1020.csv')))
+        self.assertTrue(win.open_path(os.path.join(FIXTURES, '1020.csv')))
         ni = win.links.get('ni')
         if not ni.connected:
             win.toggle_link(ni)
         pump()
-        self.assertEqual(win.findChildren(QtWidgets.QMenuBar), [])          # no default-styled menu bar
+        self.assertEqual([a.text() for a in win.menuBar().actions()],
+                         ['&File', '&Connection', '&Registers', '&View'])
         i13 = s.profile.index(13)
         s.select_reg(i13)
         pump()
@@ -236,6 +251,7 @@ class GuiSmoke(unittest.TestCase):
         win.auto_btn.click()
         pump()
         win.toggle_link(ni)                                           # combos appear for a disconnected link
+        pump()
         self.assertFalse(ni.connected)
         win.show_links()
         pump()

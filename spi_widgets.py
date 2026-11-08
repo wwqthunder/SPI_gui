@@ -22,6 +22,9 @@ RO_BG = '#F2F1EC'
 ZERO = '#D3CFC5'
 UNKNOWN = '#F7F6F2'
 UNKNOWN_EDGE = '#C9C5BA'
+DIM_ON = '#A9BCD6'          # a 1 or 0 shown but not confirmed (last known value)
+DIM_ZERO = '#E4E1D9'
+DIM_TEXT = '#8A8C90'
 DIFF = '#2E3A4A'
 MONO = 'Consolas'
 SANS = 'Segoe UI'
@@ -31,11 +34,18 @@ SANS = 'Segoe UI'
 QSS = """
 QWidget { color: #1B1C1E; }
 QMainWindow, QWidget#Body { background: #ECEAE4; }
-QFrame#Header { background: #1B1C1E; }
+QFrame#Header { background: #7B2D34; border-bottom: 4px solid #EF9A9A; }
+QFrame#Header[connectionState="offline"] { background: #7B2D34; border-bottom-color: #EF9A9A; }
+QFrame#Header[connectionState="online"] { background: #145740; border-bottom-color: #6EE7B7; }
+QFrame#Header[connectionState="partial"] { background: #795418; border-bottom-color: #FCD34D; }
+QFrame#Header[connectionState="simulation"] { background: #234E7D; border-bottom-color: #93C5FD; }
 QFrame#Header QLabel { color: #F2F1EC; }
-QFrame#Header QPushButton { color: #F2F1EC; background: transparent; border: 1px solid #55585E;
+QFrame#Header QLabel#NiStatus { font-weight: 700; padding: 4px 10px; border-radius: 5px;
+    background: rgba(0,0,0,45); color: #FFE1E1; }
+QFrame#Header QLabel#NiStatus[online="true"] { color: #B5F7D4; }
+QFrame#Header QPushButton { color: #FFFFFF; background: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,100);
     border-radius: 6px; padding: 0 14px; min-height: 34px; }
-QFrame#Header QPushButton:hover { background: #2E3035; }
+QFrame#Header QPushButton:hover { background: rgba(255,255,255,35); }
 QFrame#Header QPushButton:checked { background: #2E3035; border-color: #7FB2EC; }
 QFrame#Header QPushButton#WriteBtn { background: #1D4E89; border: 0; font-weight: 600; min-width: 160px; }
 QFrame#Header QPushButton#WriteBtn:disabled { background: #3A3D42; color: #9A9892; }
@@ -99,6 +109,9 @@ QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; border: 0; bac
 QScrollBar::add-page, QScrollBar::sub-page { background: none; }
 
 QMenu { background: #FFFFFF; border: 1px solid #CFCBC1; padding: 4px; }
+QMenuBar { background: #F4F3EF; color: #1B1C1E; border-bottom: 1px solid #D8D5CC; padding: 2px 8px; }
+QMenuBar::item { padding: 5px 12px; background: transparent; }
+QMenuBar::item:selected { background: #DDE6F1; border-radius: 4px; }
 QMenu::item { padding: 6px 28px 6px 12px; border-radius: 4px; }
 QMenu::item:selected { background: #E3EAF4; color: #1D4E89; }
 QMenu::item:disabled { color: #9A9892; }
@@ -351,6 +364,8 @@ class TileGrid(QtWidgets.QWidget):
         hl = set()
         if s.sel[0] == 'watch' and s.sel[1] < len(s.profile.watches):
             hl = {a for a, _b in s.profile.watches[s.sel[1]].bits}
+        elif s.sel[0] == 'group' and s.sel[1] < len(s.profile.groups):
+            hl = set(s.profile.groups[s.sel[1]].addresses)
         picked = {x: lab for lab, x in s.pick_labels() if x is not None}
         clip = ev.rect()
         for i, g in enumerate(self.geo):
@@ -363,11 +378,12 @@ class TileGrid(QtWidgets.QWidget):
         reg = s.reg(i)
         v = s.val[k][i]
         unknown = v is None
+        dim = s.unconfirmed_mask(k, i)
         pend = s.pending(k, i)
         bg = ACCENT_SOFT if sel else ORANGE_SOFT if pend else RO_BG if (reg.ro or not online) else CARD
         border = ACCENT if (sel or hil) else ORANGE if pend else LINE
         r = QRectF(g['rect']).adjusted(1, 1, -1, -1)
-        p.setPen(QtGui.QPen(QtGui.QColor(border), 2 if sel else 1))
+        p.setPen(QtGui.QPen(QtGui.QColor(border), 2 if (sel or hil) else 1))
         p.setBrush(QtGui.QColor(bg))
         p.drawRoundedRect(r, 6, 6)
         # address and markers
@@ -398,7 +414,7 @@ class TileGrid(QtWidgets.QWidget):
         value = g['value']
         text = '—' if unknown else str(v)
         p.setFont(self.f_val)
-        p.setPen(QtGui.QColor(INK3 if unknown else INK))
+        p.setPen(QtGui.QColor(INK3 if unknown else DIM_TEXT if dim else INK))
         p.drawText(value, Qt.AlignRight | Qt.AlignVCenter, text)
         if not reg.ro:
             tw = QtGui.QFontMetrics(self.f_val).horizontalAdvance(text)
@@ -422,6 +438,9 @@ class TileGrid(QtWidgets.QWidget):
                 p.setPen(QtGui.QPen(QtGui.QColor(UNKNOWN_EDGE), 1))
                 p.setBrush(QtGui.QColor(UNKNOWN))
                 rf = rf.adjusted(0.5, 0.5, -0.5, -0.5)
+            elif dim >> b & 1:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QtGui.QColor(DIM_ON if on else DIM_ZERO))
             else:
                 p.setPen(Qt.NoPen)
                 p.setBrush(QtGui.QColor(ACCENT if on else ZERO))
@@ -514,6 +533,8 @@ class TileGrid(QtWidgets.QWidget):
         sf = reg.scaled_field()
         if sf is not None:
             text += ' · %.3f V' % sf.volts((v >> sf.lo) & sf.full)
+        if s.unconfirmed_mask(s.chip, i):
+            text += '\nPale bits are not confirmed (last known or never read) · Read to check'
         if part == 'value' and not reg.ro:
             text += '\nClick to type a value'
         return text
@@ -637,6 +658,8 @@ class BitsMap(QtWidgets.QWidget):
         hl = set()
         if s.sel[0] == 'watch' and s.sel[1] < len(s.profile.watches):
             hl = {a for a, _b in s.profile.watches[s.sel[1]].bits}
+        elif s.sel[0] == 'group' and s.sel[1] < len(s.profile.groups):
+            hl = set(s.profile.groups[s.sel[1]].addresses)
         for k, chip in enumerate(s.profile.chips):
             x = self._chip_x(k)
             link = s.chip_link(k)
@@ -659,20 +682,22 @@ class BitsMap(QtWidgets.QWidget):
                 p.drawText(QRect(0, y - 3, self.LABEL_W - 4, 12), Qt.AlignRight | Qt.AlignVCenter, 'A%d' % reg.addr)
             for k in range(len(s.profile.chips)):
                 v = s.val[k][i]
-                dim = not s.online(k)
+                offline = not s.online(k)
+                unconfirmed = s.unconfirmed_mask(k, i)
                 x0 = self._chip_x(k)
                 for b in range(12, -1, -1):
                     if b >= reg.width:
                         continue
                     x = x0 + (12 - b) * self.ROW
+                    dim = offline or unconfirmed >> b & 1
                     if not reg.used(b):
                         color = '#E9E7E1'
                     elif v is None:
                         color = '#F1EFEA'
                     elif (v >> b) & 1:
-                        color = '#A9BCD6' if dim else ACCENT
+                        color = DIM_ON if dim else ACCENT
                     else:
-                        color = '#E4E1D9' if dim else ZERO
+                        color = DIM_ZERO if dim else ZERO
                     p.fillRect(QRect(x, y, self.CELL, self.CELL), QtGui.QColor(color))
             if s.differs(i):
                 p.setFont(self.f_head)
@@ -815,7 +840,7 @@ class BitStrip(QtWidgets.QWidget):
 
 
 class LinksButton(QtWidgets.QAbstractButton):
-    """Header chip listing every link with a connection dot."""
+    """Compact link summary; the NI hardware status has its own prominent badge."""
 
     def __init__(self, links, parent=None):
         super().__init__(parent)
@@ -823,34 +848,39 @@ class LinksButton(QtWidgets.QAbstractButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setCheckable(True)
         self.f = sans(9, QtGui.QFont.DemiBold)
+        self.setAccessibleName('Manage links')
+
+    def summary(self):
+        count = sum(l.connected for l in self.links.all())
+        return '%d/%d links %s' % (count, len(self.links.all()), 'simulated' if self.links.simulate else 'connected')
 
     def sizeHint(self):
         fm = QtGui.QFontMetrics(self.f)
-        w = 24 + sum(14 + fm.horizontalAdvance(l.name) + 14 for l in self.links.all()) + 14
+        w = 48 + fm.horizontalAdvance(self.summary())
         return QSize(w, 36)
 
     def paintEvent(self, ev):
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QtGui.QPen(QtGui.QColor('#7FB2EC' if self.isChecked() else '#55585E'), 1))
-        p.setBrush(QtGui.QColor('#2E3035' if (self.isChecked() or self.underMouse()) else '#1B1C1E'))
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 160), 1))
+        p.setBrush(QtGui.QColor(255, 255, 255, 40 if (self.isChecked() or self.underMouse()) else 15))
         p.drawRoundedRect(r, 6, 6)
         p.setFont(self.f)
         fm = QtGui.QFontMetrics(self.f)
         x = 12
         cy = self.height() / 2.0
-        for link in self.links.all():
-            on = link.connected
-            p.setPen(QtGui.QPen(QtGui.QColor('#7FB2EC' if on else '#8A8C90'), 1.5))
-            p.setBrush(QtGui.QColor('#7FB2EC') if on else Qt.NoBrush)
-            p.drawEllipse(QRectF(x, cy - 4, 8, 8))
-            x += 14
-            p.setPen(QtGui.QColor('#F2F1EC' if on else '#9A9892'))
-            tw = fm.horizontalAdvance(link.name)
-            p.drawText(QRect(int(x), 0, tw + 2, self.height()), Qt.AlignLeft | Qt.AlignVCenter, link.name)
-            x += tw + 14
-        p.setPen(QtGui.QPen(QtGui.QColor('#B9B7B0'), 1.5))
+        on = any(l.connected for l in self.links.all())
+        color = '#93C5FD' if self.links.simulate else '#86EFAC' if on else '#FECACA'
+        p.setPen(QtGui.QPen(QtGui.QColor(color), 1.5))
+        p.setBrush(QtGui.QColor(color))
+        p.drawEllipse(QRectF(x, cy - 4, 8, 8))
+        x += 14
+        p.setPen(QtGui.QColor('#FFFFFF'))
+        tw = fm.horizontalAdvance(self.summary())
+        p.drawText(QRect(x, 0, tw + 2, self.height()), Qt.AlignLeft | Qt.AlignVCenter, self.summary())
+        x += tw + 8
+        p.setPen(QtGui.QPen(QtGui.QColor('#FFFFFF'), 1.5))
         p.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x, cy - 2), QtCore.QPointF(x + 4, cy + 2),
                                         QtCore.QPointF(x + 8, cy - 2)]))
         p.end()
@@ -972,6 +1002,7 @@ class Stepper(QtWidgets.QWidget):
         self._value = max(0, min(self._max, int(v)))
         if not self.edit.hasFocus():
             self.edit.setText(str(self._value))
+            set_prop(self.edit, 'bad', False)
 
     def _set(self, v):
         v = max(0, min(self._max, int(v)))

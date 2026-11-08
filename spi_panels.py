@@ -4,7 +4,7 @@ from PyQt5.QtCore import Qt
 
 import spi_model as m
 from spi_links import CLOCKS_KHZ, VOLTAGES
-from spi_widgets import (ACCENT, ACCENT_SOFT, INK, INK3, LINE2, ORANGE, ORANGE_SOFT, ORANGE_TEXT,
+from spi_widgets import (ACCENT, ACCENT_SOFT, DIM_ON, DIM_TEXT, INK, INK3, LINE2, ORANGE, ORANGE_SOFT, ORANGE_TEXT,
                          BitStrip, Combo, FlowLayout, Stepper, Switch, dot_icon, mono, sans, set_prop)
 
 
@@ -102,8 +102,9 @@ class Rail(QtWidgets.QWidget):
         lay.addSpacing(10)
 
         self.w_title = label('WATCHES', 'Eyebrow')
-        lay.addWidget(hbox(self.w_title, None, button('+ Pick bits', lambda: self.s.start_pick(),
-                                                      tip='Build a value from bits of any registers (the old Picker)')))
+        self.pick_btn = button('+ Pick bits', self.s.toggle_pick, checkable=True,
+                               tip='Enter bit picking; click again or press Esc to exit')
+        lay.addWidget(hbox(self.w_title, None, self.pick_btn))
         self.w_note = label('', 'Muted', wrap=True)
         lay.addWidget(self.w_note)
         self.tree = QtWidgets.QTreeWidget()
@@ -117,6 +118,17 @@ class Rail(QtWidgets.QWidget):
         self.tree.header().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
         self.tree.itemClicked.connect(lambda item, _col: self.s.select_watch(self.tree.indexOfTopLevelItem(item)))
         lay.addWidget(self.tree, 3)
+        lay.addSpacing(10)
+
+        lay.addWidget(hbox(label('REGISTER GROUPS', 'Eyebrow'), None,
+                           button('+ Range', win.new_group, tip='Batch read/write whole registers by address')))
+        self.groups = QtWidgets.QListWidget()
+        self.groups.setMinimumHeight(70)
+        self.groups.setMaximumHeight(140)
+        self.groups.itemClicked.connect(lambda item: self.s.select_group(self.groups.row(item)))
+        self.groups.itemDoubleClicked.connect(lambda _item: win.edit_group())
+        lay.addWidget(self.groups, 1)
+        lay.addWidget(label('Inclusive ranges, e.g. A1-A16, A20.', 'Muted', wrap=True))
         lay.addSpacing(10)
 
         lay.addWidget(label('SNAPSHOTS', 'Eyebrow'))
@@ -135,6 +147,18 @@ class Rail(QtWidgets.QWidget):
     def refresh(self, kinds):
         s = self.s
         p = s.profile
+        self.pick_btn.setChecked(s.pick is not None)
+        self.pick_btn.setText('Exit picking' if s.pick is not None else '+ Pick bits')
+        if kinds & {'profile', 'groups'}:
+            self.groups.clear()
+            for g in p.groups:
+                item = QtWidgets.QListWidgetItem('%s  ·  %d regs' % (g.name, len(g.addresses)))
+                item.setToolTip(g.range_text())
+                self.groups.addItem(item)
+        if s.sel[0] == 'group':
+            self.groups.setCurrentRow(s.sel[1])
+        else:
+            self.groups.clearSelection()
         if kinds & {'profile', 'links', 'names', 'layout'}:
             self.pf['proto'].setText('Classic, chip select' if p.protocol == m.CLASSIC else 'Chip address (CA)')
             groups = []
@@ -171,7 +195,9 @@ class Rail(QtWidgets.QWidget):
             for n, w in enumerate(p.watches):
                 item = self.tree.topLevelItem(n)
                 if item is not None:
-                    item.setText(1, w.fmt(s.watch_raw(w)))
+                    known, shown = s.watch_known(w), s.watch_shown(w)
+                    item.setText(1, w.fmt(s.watch_raw(w)) if shown else '—')
+                    item.setForeground(1, QtGui.QBrush(QtGui.QColor(INK if known else DIM_TEXT)))
                     item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
             if s.sel[0] == 'watch' and s.sel[1] < self.tree.topLevelItemCount():
                 self.tree.setCurrentItem(self.tree.topLevelItem(s.sel[1]))
@@ -357,6 +383,7 @@ class RegisterInspector(QtWidgets.QWidget):
         reg = s.reg(i)
         v, cv = s.val[k][i], s.chipv[k][i]
         unknown = v is None
+        dim = s.unconfirmed_mask(k, i)
         pend = s.pending(k, i)
         online = s.online(k)
         link = s.chip_link(k)
@@ -365,6 +392,7 @@ class RegisterInspector(QtWidgets.QWidget):
         self.name.setPlaceholderText(reg.title() or 'Name this register')
         set_idle(self.name, reg.name)
         self.big.setText('—' if unknown else str(v))
+        self.big.setStyleSheet('color:%s;' % DIM_TEXT if dim else '')
         self.valline.setText('not read yet' if unknown else '0x%0*X · 0b%s' % ((reg.width + 3) // 4, v, format(v, '0%db' % reg.width)))
         if not online:
             text = ('Unsent — %s is offline' % link.name) if pend else ('Offline — not read yet' if unknown else
@@ -373,6 +401,9 @@ class RegisterInspector(QtWidgets.QWidget):
         elif pend:
             text = 'Unsent — chip holds %s' % ('an unread value' if cv is None else cv)
             style_pill(self.status, 'pending')
+        elif dim:
+            text = 'Last known value — read to confirm'
+            style_pill(self.status, 'idle')
         else:
             text = 'Not read yet' if unknown else 'Read-only readout' if reg.ro else (
                 'Written — auto-write is on' if s.auto else 'In sync with chip')
@@ -391,8 +422,12 @@ class RegisterInspector(QtWidgets.QWidget):
             lab = pos.get((reg.addr, b))
             if lab is not None:
                 bg, fg, bd, text = ORANGE_SOFT, ORANGE_TEXT, ORANGE, lab
+            elif on and dim >> b & 1:
+                bg, fg, bd, text = DIM_ON, '#FFFFFF', DIM_ON, '1'
             elif on:
                 bg, fg, bd, text = ACCENT, '#FFFFFF', ACCENT, '1'
+            elif not unknown and dim >> b & 1:
+                bg, fg, bd, text = '#FFFFFF', DIM_TEXT, LINE2, '0'
             else:
                 bg, fg, bd = ('#FFFFFF', INK, LINE2) if used else ('#EFEDE7', INK3, LINE2)
                 text = '·' if unknown else '0'
@@ -426,7 +461,7 @@ class RegisterInspector(QtWidgets.QWidget):
             else:
                 ctl.setValue(fv)
 
-        self.width_box.setVisible(not reg.fields)
+        self.width_box.setVisible(not reg.fields and s.profile.protocol == m.CLASSIC)
         self.w5.setChecked(reg.width == 5)
         self.w13.setChecked(reg.width == 13)
 
@@ -494,7 +529,7 @@ class RegisterInspector(QtWidgets.QWidget):
         if self._busy:
             return
         v = self.s.val[k][self.i]
-        if edit.text().strip() == ('' if v is None else str(v)):
+        if not self.s.unconfirmed_mask(k, self.i) and edit.text().strip() == ('' if v is None else str(v)):
             return
         err = self.run(self.s.type_value, self.i, edit.text(), k)
         set_prop(edit, 'bad', bool(err))
@@ -560,6 +595,7 @@ class WatchInspector(QtWidgets.QWidget):
         self.wi = wi
         if key != self.key:
             self.key = key
+            set_prop(self.edit, 'bad', False)       # an invalid entry belonged to the previous watch
             clear_layout(self.regs_box)
             self.reg_rows = []
             for i in s.watch_regs(w):
@@ -576,6 +612,8 @@ class WatchInspector(QtWidgets.QWidget):
         w = s.profile.watches[self.wi]
         k = s.chip
         raw = s.watch_raw(w)
+        known = s.watch_known(w)
+        shown = known or s.watch_shown(w)
         n, frac = w.width, w.frac
         online = s.online(k)
         pend = [i for i, _b in self.reg_rows if s.pending(k, i)]
@@ -583,32 +621,41 @@ class WatchInspector(QtWidgets.QWidget):
                                                  'FOUND IN FIELD NAMES' if w.src == 'names' else 'PICKED BY HAND'))
         self.name.setText(w.name)
         self.range.setText(w.width_label())
-        self.big.setText(w.fmt(raw))
+        self.big.setText(w.fmt(raw) if shown else '—')
+        self.big.setStyleSheet('' if known else 'color:%s;' % DIM_TEXT)
         b = format(raw, '0%db' % n)
         bpt = (b[:n - frac] or '0') + '.' + b[n - frac:] if frac else b
-        self.valline.setText('%s0x%X · 0b%s' % ('raw ' if frac else '', raw, bpt))
+        self.valline.setText('%s0x%X · 0b%s' % ('raw ' if frac else '', raw, bpt) if shown else 'Not all bits have been read or set')
         if pend:
             text = 'Unsent — %d register%s%s' % (len(pend), '' if len(pend) == 1 else 's',
                                                 ' to write' if online else ', %s is offline' % s.chip_link(k).name)
             style_pill(self.status, 'pending')
+        elif not known:
+            text = ('Last known value — read to confirm' if shown else 'Not read yet') if online else (
+                    'Offline — last values read over %s' % s.chip_link(k).name if shown else 'Offline — not read yet')
+            style_pill(self.status, 'idle')
         else:
             text = 'In sync with chip' if online else 'Offline — last values read over %s' % s.chip_link(k).name
             style_pill(self.status, 'ok' if online else 'idle')
         self.status.setText(text)
         self.read_btn.setEnabled(online)
         self.write_btn.setEnabled(online and bool(pend))
-        set_idle(self.edit, w.fmt(raw))
+        set_idle(self.edit, w.fmt(raw) if known else '')
         items = []
         if frac == n:
             items.append({'kind': 'point', 'gap': 8})
         for kbit in range(n - 1, -1, -1):
             a, bit = w.bits[kbit]
             on = (raw >> kbit) & 1
+            i = s.profile.index(a)
+            bit_known = i >= 0 and s.known_mask(k, i) & (1 << bit)
+            bit_shown = bit_known or (i >= 0 and s.val[k][i] is not None)
             nxt = w.bits[kbit - 1][0] if kbit > 0 else a
             gap = 2 if (frac and kbit == frac) else (10 if nxt != a else 2)
-            items.append({'kind': 'bit', 'text': '1' if on else '0', 'sub': '%d.%d' % (a, bit),
-                          'bg': ACCENT if on else '#FFFFFF', 'fg': '#FFFFFF' if on else INK,
-                          'bd': ACCENT if on else LINE2, 'gap': gap,
+            hue = ACCENT if bit_known else DIM_ON
+            items.append({'kind': 'bit', 'text': ('1' if on else '0') if bit_shown else '·', 'sub': '%d.%d' % (a, bit),
+                          'bg': hue if on else '#FFFFFF', 'fg': '#FFFFFF' if on else INK if bit_known else DIM_TEXT,
+                          'bd': hue if on else LINE2, 'gap': gap, 'enabled': i >= 0 and not s.reg(i).ro,
                           'tip': '%s bit %d = A%d bit %d' % (w.name, kbit - frac, a, bit)})
             if frac and kbit == frac:
                 items.append({'kind': 'point', 'gap': 8})
@@ -618,18 +665,23 @@ class WatchInspector(QtWidgets.QWidget):
             v = s.val[k][i]
             reg = s.reg(i)
             btn.setText('A%-4d %s   %s' % (reg.addr, '—' if v is None else '0b' + format(v, '0%db' % reg.width),
-                                           'unsent' if s.pending(k, i) else 'in sync'))
+                                           'unsent' if s.pending(k, i) else 'not read' if v is None else
+                                           'last known' if s.unconfirmed_mask(k, i) else 'in sync'))
             btn.setStyleSheet('color:%s;' % ORANGE_TEXT if s.pending(k, i) else '')
 
     def _typed(self):
         w = self.s.profile.watches[self.wi]
-        if self.edit.text().strip() == w.fmt(self.s.watch_raw(w)):
+        # Retyping a last known value is a deliberate write, not a no-op.
+        if self.s.watch_known(w) and self.edit.text().strip() == w.fmt(self.s.watch_raw(w)):
             return
         err = self.run(self.s.type_watch, self.wi, self.edit.text())
         set_prop(self.edit, 'bad', bool(err))
 
     def _step(self, d):
         w = self.s.profile.watches[self.wi]
+        if not self.s.watch_known(w):
+            self.s.say('Read this watch or type a complete value before stepping it.')
+            return
         self.run(self.s.set_watch, self.wi, self.s.watch_raw(w) + d)
 
     def _bit(self, n):
@@ -638,7 +690,7 @@ class WatchInspector(QtWidgets.QWidget):
         kbits = [x for x in items if x['kind'] == 'bit']
         pos = kbits.index(items[n])
         kbit = w.width - 1 - pos
-        self.run(self.s.set_watch, self.wi, self.s.watch_raw(w) ^ (1 << kbit))
+        self.run(self.s.toggle_watch_bit, self.wi, kbit)
 
     def _delete(self):
         w = self.s.profile.watches[self.wi]
@@ -658,9 +710,15 @@ class PickPanel(QtWidgets.QFrame):
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(6)
-        self.title = label('')
+        self.title = label('', wrap=True)
+        self.title.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         self.title.setStyleSheet('color:%s; font-weight:600;' % ORANGE_TEXT)
-        lay.addWidget(self.title)
+        self.close_btn = button('×', self.s.cancel_pick, tip='Exit picking (Esc)')
+        self.close_btn.setStyleSheet('padding:0; min-width:28px; min-height:28px;')
+        self.close_btn.setFixedSize(30, 30)
+        title_row = hbox(self.title, self.close_btn)
+        title_row.layout().setStretch(0, 1)
+        lay.addWidget(title_row)
         lay.addWidget(label('Click bits in the tiles, most significant first. Click a picked bit again to drop it.',
                             wrap=True))
         lay.addWidget(label('Name', 'Muted'))
@@ -672,7 +730,13 @@ class PickPanel(QtWidgets.QFrame):
         lay.addWidget(label('Order, most significant first', 'Muted'))
         self.chips = QtWidgets.QWidget()
         self.flow = FlowLayout(self.chips, 4)
-        lay.addWidget(self.chips)
+        self.selection_scroll = QtWidgets.QScrollArea()
+        self.selection_scroll.setWidgetResizable(True)
+        self.selection_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.selection_scroll.setMinimumHeight(40)
+        self.selection_scroll.setMaximumHeight(150)
+        self.selection_scroll.setWidget(self.chips)
+        lay.addWidget(self.selection_scroll)
         self.empty = label('No bits picked yet', 'Muted')
         lay.addWidget(self.empty)
         self.summary = label('', 'Muted', wrap=True)
@@ -682,7 +746,8 @@ class PickPanel(QtWidgets.QFrame):
         lay.addWidget(hbox(self.point_btn, button('Undo last', lambda: self.s.pick_undo()),
                            button('Clear', lambda: self.s.pick_clear())))
         self.save_btn = button('Save watch', self._save, primary=True)
-        lay.addWidget(hbox(self.save_btn, button('Cancel', lambda: self.s.cancel_pick())))
+        self.cancel_btn = button('Exit picking (Esc)', self.s.cancel_pick)
+        lay.addWidget(hbox(self.save_btn, self.cancel_btn))
 
     def _save(self):
         self.s.pick_rename(self.name.text())
@@ -723,7 +788,130 @@ class PickPanel(QtWidgets.QFrame):
         self.chips.updateGeometry()
 
 
+class RegisterGroupDialog(QtWidgets.QDialog):
+    """Validate an address group without changing the active profile until Save."""
+    def __init__(self, session, parent=None, gi=None):
+        super().__init__(parent)
+        self.s, self.gi = session, gi
+        self.setWindowTitle('Edit register group' if gi is not None else 'New register group')
+        self.setMinimumWidth(430)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addWidget(label('Name'))
+        self.name = QtWidgets.QLineEdit()
+        self.name.setPlaceholderText('e.g. PLL configuration')
+        layout.addWidget(self.name)
+        layout.addWidget(label('Register addresses · both ends included'))
+        self.range_edit = QtWidgets.QLineEdit()
+        self.range_edit.setPlaceholderText('A1-A16, A20, A25-A30')
+        layout.addWidget(self.range_edit)
+        layout.addWidget(label('Use register addresses, not old table row numbers.\n'
+                               'Read/write this group on the current chip, or choose all chips.', 'Muted', wrap=True))
+        self.preview = label('', wrap=True)
+        layout.addWidget(self.preview)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        self.save_btn = buttons.button(QtWidgets.QDialogButtonBox.Save)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.name.textChanged.connect(self._validate)
+        self.range_edit.textChanged.connect(self._validate)
+        if gi is not None:
+            group = session.profile.groups[gi]
+            self.name.setText(group.name)
+            self.range_edit.setText(group.range_text())
+        self._validate()
+
+    def _validate(self):
+        try:
+            group = m.validate_group(self.s.profile, m.RegisterGroup(self.name.text().strip(),
+                                     m.parse_register_range(self.range_edit.text())))
+        except ValueError as e:
+            self.preview.setText(str(e))
+            self.preview.setStyleSheet('color:#A8480A;')
+            self.save_btn.setEnabled(False)
+        else:
+            self.preview.setText('%d registers · %s' % (len(group.addresses), group.range_text()))
+            self.preview.setStyleSheet('color:#166534;')
+            self.save_btn.setEnabled(True)
+
+    def _save(self):
+        try:
+            self.s.save_group(self.name.text(), self.range_edit.text(), self.gi)
+        except ValueError:
+            self._validate()
+            return
+        self.accept()
+
+
+class RegisterGroupInspector(QtWidgets.QWidget):
+    def __init__(self, session, win):
+        super().__init__()
+        self.s, self.win, self.gi = session, win, None
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(label('REGISTER GROUP', 'Eyebrow'))
+        self.name = label('', wrap=True, mono_pt=13)
+        self.range_text = label('', 'Muted', wrap=True, mono_pt=9)
+        lay.addWidget(self.name)
+        lay.addWidget(self.range_text)
+        self.scope = QtWidgets.QCheckBox('Apply to all chips in this profile')
+        self.scope.toggled.connect(self.update_values)
+        lay.addWidget(self.scope)
+        self.info = label('', wrap=True)
+        lay.addWidget(self.info)
+        self.read_btn = button('Read group', lambda: win.run(session.read_group, self.gi, self.scope.isChecked()))
+        self.write_btn = button('Write group', lambda: win.run(session.write_group, self.gi, self.scope.isChecked()), primary=True)
+        lay.addWidget(hbox(self.read_btn, self.write_btn))
+        lay.addWidget(label('Write sends the current value of every writable register in this group. '
+                            'Read-only and unset registers are skipped; other registers are untouched.', 'Muted', wrap=True))
+        self.rows = QtWidgets.QTreeWidget()
+        self.rows.setHeaderLabels(['Address', 'Value', 'State'])
+        self.rows.setRootIsDecorated(False)
+        self.rows.setMinimumHeight(180)
+        self.rows.header().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
+        self.rows.itemDoubleClicked.connect(lambda item, _col: session.select_reg(item.data(0, Qt.UserRole)))
+        lay.addWidget(self.rows)
+        lay.addWidget(hbox(button('Edit range…', win.edit_group), None,
+                           button('Delete group', win.delete_group, danger=True)))
+
+    def show_group(self, gi):
+        if gi != self.gi:
+            self.scope.setChecked(False)
+        self.gi = gi
+        self.update_values()
+
+    def update_values(self):
+        if self.gi is None or self.gi >= len(self.s.profile.groups):
+            return
+        s, g = self.s, self.s.profile.groups[self.gi]
+        self.name.setText(g.name)
+        self.range_text.setText(g.range_text())
+        self.scope.setVisible(len(s.profile.chips) > 1)
+        targets = list(range(len(s.profile.chips))) if self.scope.isChecked() else [s.chip]
+        self.info.setText('%d registers × %d chip%s · %s' % (len(g.addresses), len(targets),
+                         '' if len(targets) == 1 else 's', ', '.join(s.profile.chips[k].label for k in targets)))
+        self.read_btn.setEnabled(any(s.online(k) for k in targets))
+        # Same rule as the group write: a register with only a last known value sends nothing.
+        writable = any(s.online(k) and not s.reg(s.profile.index(a)).ro and s.val[k][s.profile.index(a)] is not None
+                       and s.known_mask(k, s.profile.index(a)) for k in targets for a in g.addresses)
+        self.write_btn.setEnabled(writable)
+        self.rows.clear()
+        for a in g.addresses:
+            i = s.profile.index(a)
+            v = s.val[s.chip][i]
+            state = ('read-only' if s.reg(i).ro else 'unsent' if s.pending(s.chip, i) else 'unset' if v is None else
+                     'last known' if s.unconfirmed_mask(s.chip, i) else 'in sync')
+            item = QtWidgets.QTreeWidgetItem(['A%d' % a, '—' if v is None else str(v), state])
+            item.setData(0, Qt.UserRole, i)
+            item.setToolTip(0, s.reg(i).title())
+            self.rows.addTopLevelItem(item)
+
+
 # ---------------------------------------------------------------- links
+
+def _hz(hz):
+    return '%g MHz' % round(hz / 1e6, 3) if hz >= 1e6 else '%g kHz' % round(hz / 1e3, 3)
+
 
 class LinksPanel(QtWidgets.QFrame):
     """Popup under the header's links chip: connect the NI adapter and Pico W boards."""
@@ -760,8 +948,12 @@ class LinksPanel(QtWidgets.QFrame):
             addr = link.addr or ('USB' if link.kind == 'ni' else 'not discovered yet')
             if links.simulate and link.kind != 'sim':
                 addr += ' · simulated'
-            info = label('%s · %s' % ('Connected' if link.connected else 'Not connected',
-                                      'this profile: ' + ', '.join(used) if used else 'not used by this profile'),
+            state = 'Connected' if link.connected else 'Not connected'
+            actual = getattr(link.backend, 'actual_hz', None) if link.connected else None
+            if actual:
+                asked = getattr(link.backend, 'asked_hz', None) or actual
+                state +=' · SPI %s%s' % (_hz(actual), '' if actual == asked else ' (asked %s)' % _hz(asked))
+            info = label('%s · %s' % (state, 'this profile: ' + ', '.join(used) if used else 'not used by this profile'),
                          'Muted')
             col = QtWidgets.QWidget()
             cl = QtWidgets.QVBoxLayout(col)
@@ -792,15 +984,25 @@ class LinksPanel(QtWidgets.QFrame):
         line.setStyleSheet('color:#E6E3DB;')
         self.lay.addWidget(line)
         note = ('%d board%s answered. Connect the ones you need.' % (len(links.found), '' if len(links.found) == 1 else 's')
-                if links.found else 'Broadcasts DISCOVER_PICO on UDP 5006.')
+                if links.found else 'Finds SPI/TCP v2 Pico firmware on UDP 5006.')
         self.lay.addWidget(hbox(button('Discover Pico', win.discover), label(note, 'Muted', wrap=True), None,
                                 button('Reset chips', lambda: win.run(s.reset_chips), danger=True,
                                        tip='Reset command (cmd 7) to every chip on a connected link')))
+        clashes = links.name_conflicts()
+        for name, addrs in clashes.items():
+            warn = label('%d boards answer as Pico %s (%s). Chips are routed by this name, so give each board '
+                         'its own NUM in main.py.' % (len(addrs), name, ', '.join(addrs)), wrap=True)
+            warn.setStyleSheet('color:%s;' % ORANGE_TEXT)
+            self.lay.addWidget(warn)
         for name, ip, port in links.found:
             dot = QtWidgets.QLabel()
             dot.setPixmap(dot_icon(False).pixmap(10, 10))
+            connect = button('Connect', lambda n=name: win.connect_found(n), primary=True)
+            if name in clashes:
+                connect.setEnabled(False)
+                connect.setToolTip('Another board uses the same name')
             self.lay.addWidget(hbox(dot, label('Pico ' + name), label('%s:%d' % (ip, port), 'Muted', mono_pt=8), None,
-                                    button('Connect', lambda n=name: win.connect_found(n), primary=True), spacing=8))
+                                    connect, spacing=8))
         sim = Switch('Simulate hardware (every link talks to in-memory chips)')
         sim.setChecked(links.simulate)
         sim.toggled.connect(win.set_simulate)

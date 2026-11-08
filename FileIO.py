@@ -12,6 +12,7 @@ shortcut_headers = ["Name", "Range", "Bin", "Dec"]
 
 def load(path):
     _, extension = os.path.splitext(path)
+    extension = extension.lower()           # .CSV / .XLSM as well
     shortcut = None
     if '.xlsm' in extension:
         data = loadxlsm(path)
@@ -30,7 +31,8 @@ def load(path):
 
 
 def loadxlsm(path):
-    raw = pd.read_excel(open(path, 'rb'), sheet_name="SPI", usecols="C:M,O:Q", skiprows=4, names=xlsm_headers, dtype=object, na_filter=False)
+    with open(path, 'rb') as f:             # closed afterwards: Windows keeps an open file locked
+        raw = pd.read_excel(f, sheet_name="SPI", usecols="C:M,O:Q", skiprows=4, names=xlsm_headers, dtype=object, na_filter=False)
     data = pd.DataFrame(data=[[""] * len(data_headers) for _ in range(raw.shape[0])], index=range(raw.shape[0]), columns=data_headers)
     for _ in data_headers:
         if _ in raw.columns:
@@ -58,7 +60,11 @@ def loadcsv(path):
 
 
 def loadxls(path):
-    xls = pd.ExcelFile(path)
+    with pd.ExcelFile(path) as xls:         # closed afterwards: Windows keeps an open file locked
+        return _loadxls(xls)
+
+
+def _loadxls(xls):
     raw = pd.read_excel(xls, sheet_name=0, dtype=object, na_filter=False)
     data = pd.DataFrame(data=[[""] * len(data_headers) for _ in range(raw.shape[0])], index=range(raw.shape[0]),
                         columns=data_headers)

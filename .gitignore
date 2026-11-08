@@ -3,6 +3,12 @@
 config.spi
 version.py
 
+# Lab chip tables used by some tests; they stay on the lab machines
+tests/fixtures/
+
+# Pico WiFi name and password; pico/wifi_config.example.py shows the format
+pico/wifi_config.py
+
 # ===================== Python =====================
 __pycache__/
 *.py[cod]

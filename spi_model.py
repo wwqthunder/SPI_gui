@@ -9,12 +9,18 @@ import math
 import os
 import re
 import time
+import tempfile
+import copy
 from collections import OrderedDict
 from dataclasses import dataclass, field as dc_field
 from typing import List, Optional, Tuple
 
 CLASSIC = 'classic'
 CA = 'ca'
+
+
+class OperationCancelled(Exception):
+    """A user cancellation stops between transfers, never halfway through a frame."""
 
 BUS_ONE = re.compile(r'^([A-Za-z_]\w*)<(\d+)(?::(\d+))?>$')      # FLL_KP<3> or FCW_IN<5:9>
 BUS_ANY = re.compile(r'([A-Za-z_]\w*)<\d+(?::\d+)?>')
@@ -158,6 +164,22 @@ class Watch:
 
 
 @dataclass
+class RegisterGroup:
+    """An ordered set of whole register addresses, independent of bit watches."""
+    name: str
+    addresses: List[int]
+
+    def range_text(self):
+        runs = []
+        for a in self.addresses:
+            if runs and a == runs[-1][1] + 1:
+                runs[-1][1] = a
+            else:
+                runs.append([a, a])
+        return ', '.join('A%d' % a if a == b else 'A%d-A%d' % (a, b) for a, b in runs)
+
+
+@dataclass
 class Profile:
     name: str
     protocol: str = CLASSIC
@@ -166,6 +188,8 @@ class Profile:
     watches: List[Watch] = dc_field(default_factory=list)
     skipped: List[str] = dc_field(default_factory=list)      # names auto-detection left out
     path: str = ''
+    hidden_watches: List[str] = dc_field(default_factory=list)
+    groups: List[RegisterGroup] = dc_field(default_factory=list)
     _idx: Optional[dict] = dc_field(default=None, repr=False, compare=False)
 
     def index(self, addr):
@@ -193,6 +217,23 @@ def parse_addr_list(spec):
         else:
             out.append(int(part))
     return out
+
+
+def parse_register_range(text):
+    """Inclusive address ranges, e.g. A1-A8, 12, A20:24. Preserve order; deduplicate."""
+    result = []
+    for part in str(text).replace(' ', '').replace('–', '-').replace('，', ',').split(','):
+        match = re.fullmatch(r'[Aa]?(\d+)(?:[-:][Aa]?(\d+))?', part)
+        if not match:
+            raise ValueError('Use register addresses such as A1-A8, A12, A20-A24.')
+        first = int(match.group(1))
+        last = int(match.group(2)) if match.group(2) else first
+        if not 0 <= first <= last <= 511:
+            raise ValueError('Ranges must be ascending and within A0-A511.')
+        for a in range(first, last + 1):
+            if a not in result:
+                result.append(a)
+    return result
 
 
 def seq_to_bits(seq):
@@ -239,7 +280,7 @@ def parse_value(text, max_value):
             raise ValueError
     except ValueError:
         return None, 'Enter a number: decimal, 0x… or 0b…'
-    if v > max_value:
+    if v < 0 or v > max_value:
         return None, 'Out of range: 0–%d' % max_value
     return v, None
 
@@ -316,7 +357,70 @@ def detect_watches(registers):
 
 # ---------------------------------------------------------------- profile files
 
+def validate_profile(p):
+    """Reject unusable profiles before replacing an active session."""
+    if p.protocol not in (CLASSIC, CA):
+        raise ValueError('Unknown protocol: %s' % p.protocol)
+    if not p.chips or not p.registers:
+        raise ValueError('A profile needs at least one chip and one register.')
+    labels, addresses = set(), set()
+    for chip in p.chips:
+        if (not isinstance(chip.label, str) or not chip.label or chip.label in labels or
+                not isinstance(chip.link, str) or not chip.link.strip()):
+            raise ValueError('Chip labels must be nonempty and unique, with a link.')
+        labels.add(chip.label)
+        if not 0 <= chip.ss <= 255 or (chip.caddr is not None and not 0 <= chip.caddr <= 63):
+            raise ValueError('Invalid chip select or chip address for %s.' % chip.label)
+    max_addr, max_width = (511, 11) if p.protocol == CA else (255, 13)
+    for reg in p.registers:
+        if reg.addr in addresses or not 0 <= reg.addr <= max_addr or not 1 <= reg.width <= max_width:
+            raise ValueError('Invalid or duplicate register A%s (width %s).' % (reg.addr, reg.width))
+        addresses.add(reg.addr)
+        for f in reg.fields:
+            if f.lo < 0 or f.width < 1 or f.hi >= reg.width:
+                raise ValueError('Field %s exceeds A%d.' % (f.name, reg.addr))
+            if not math.isfinite(f.vmin) or (f.vmax is not None and not math.isfinite(f.vmax)):
+                raise ValueError('Field %s has a non-finite voltage range.' % f.name)
+    p.reindex()
+    for w in p.watches:
+        if not w.bits or not 0 <= w.frac <= w.width or len(set(w.bits)) != w.width:
+            raise ValueError('Invalid bit range for watch %s.' % w.name)
+        for a, b in w.bits:
+            i = p.index(a)
+            if i < 0 or not 0 <= b < p.registers[i].width:
+                raise ValueError('Watch %s refers to missing bit A%d[%d].' % (w.name, a, b))
+    for group in p.groups:
+        validate_group(p, group)
+    return p
+
+
+def validate_group(profile, group):
+    if not group.name.strip() or not group.addresses or len(set(group.addresses)) != len(group.addresses):
+        raise ValueError('A register group needs a name and unique register addresses.')
+    missing = [a for a in group.addresses if profile.index(a) < 0]
+    if missing:
+        raise ValueError('These registers are not in the profile: %s' % ', '.join('A%d' % a for a in missing))
+    return group
+
+
+def _save_json(data, path):
+    """Replace only after a complete write; leave the previous file on any failure."""
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix='.spi-', suffix='.tmp', dir=folder)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=1, ensure_ascii=False, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 def profile_from_dict(d, path=''):
+    if not isinstance(d, dict) or d.get('format', 'spi-profile/1') != 'spi-profile/1':
+        raise ValueError('Not a SPI profile file.')
     protocol = d.get('protocol', CLASSIC)
     default_w = int(d.get('width', 10 if protocol == CA else 13))
     regs = OrderedDict()
@@ -340,12 +444,14 @@ def profile_from_dict(d, path=''):
                   None if c.get('caddr') is None else int(c['caddr']))
              for c in d.get('chips', [{'label': 'SS0'}])]
     auto, skipped = detect_watches(registers)
-    watches = list(auto)
+    hidden = list(d.get('hidden_watches', []))
+    watches = [w for w in auto if w.name not in hidden]
     for wd in d.get('watches', []):
         bits, frac = parse_range(wd['range'])
         watches.append(Watch(wd['name'], bits, frac, 'picked'))
     name = d.get('name') or os.path.splitext(os.path.basename(path))[0] or 'Profile'
-    return Profile(name, protocol, chips, registers, watches, skipped, path)
+    groups = [RegisterGroup(g['name'], parse_register_range(g['range'])) for g in d.get('groups', [])]
+    return validate_profile(Profile(name, protocol, chips, registers, watches, skipped, path, hidden, groups))
 
 
 def profile_to_dict(p):
@@ -376,7 +482,9 @@ def profile_to_dict(p):
         chips.append(cd)
     watches = [OrderedDict([('name', w.name), ('range', w.range_text())]) for w in p.watches if w.src != 'names']
     return OrderedDict([('format', 'spi-profile/1'), ('name', p.name), ('protocol', p.protocol),
-                        ('chips', chips), ('registers', regs), ('watches', watches)])
+                        ('chips', chips), ('registers', regs), ('watches', watches),
+                        ('hidden_watches', list(p.hidden_watches)),
+                        ('groups', [{'name': g.name, 'range': g.range_text()} for g in p.groups])])
 
 
 def load_profile(path):
@@ -385,8 +493,8 @@ def load_profile(path):
 
 
 def save_profile(p, path):
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(profile_to_dict(p), f, indent=1, ensure_ascii=False)
+    validate_profile(p)
+    _save_json(profile_to_dict(p), path)
     p.path = path
 
 
@@ -433,6 +541,12 @@ def profile_from_table(rows, name, path=''):
         pos = _int(r.get('Pos')) or 0
         size = _int(r.get('Size')) or width
         lo = pos - 1 if pos >= 1 else 0
+        if ca:
+            # The old GUI shows CA registers as 10 bits and ignores RegSize (often the default 13).
+            # The frame carries 11, so a field that needs bit 10 widens the register to fit;
+            # a wider Size (also ignored by the old GUI) is cut at bit 10.
+            reg.width = max(reg.width, min(11, lo + size))
+            size = max(1, min(size, reg.width - lo))
         fname = str(r.get('Name', '') or '').strip()
         if fname and not any(f.name == fname and f.lo == lo and f.width == size for f in reg.fields):
             vmax = _float(r.get('VolMax'))
@@ -503,7 +617,8 @@ def blank_profile(count=64, width=5):
 class Session:
     """Values and editing state of one profile, and every operation the GUI offers.
 
-    val[k][i]      value shown for register i of chip k (None: never read nor set)
+    val[k][i]      value shown for register i of chip k (None: never read nor set).  While
+                   chipv is unknown, bits outside touched are the last known value only.
     chipv[k][i]    value the chip is known to hold (None: unknown)
     touched[k][i]  bits edited since chipv was last known.  Writing a register whose
                    chip value is unknown reads it first and replaces only these bits,
@@ -522,6 +637,32 @@ class Session:
         self.snapshots = []         # [{'name': str, 'values': {...}}]
         self.status = ''
         self._subs = []
+        self.cancel_event = None
+        self.links.subscribe(self._link_changed)
+
+    def fork_for_io(self, cancel_event=None):
+        other = Session(self.links.fork())
+        other.profile = copy.deepcopy(self.profile)
+        for name in ('val', 'chipv', 'touched'):
+            setattr(other, name, [list(row) for row in getattr(self, name)])
+        other.chip, other.sel, other.auto = self.chip, self.sel, self.auto
+        other.status = self.status
+        other.cancel_event = cancel_event
+        return other
+
+    def accept_io(self, other):
+        def link_state(links):
+            return (links.simulate, links.found,
+                    [(x.id, x.connected, x.addr) for x in links.all()])
+        changed = link_state(self.links) != link_state(other.links)
+        self.links.accept(other.links)
+        self.val, self.chipv, self.touched = other.val, other.chipv, other.touched
+        self.status = other.status
+        self.emit(*(('links', 'values', 'status') if changed else ('values', 'status')))
+
+    def _check_cancel(self):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise OperationCancelled('Stopped between transfers; completed writes were kept.')
 
     # -- notification
     def subscribe(self, fn):
@@ -537,6 +678,8 @@ class Session:
 
     # -- profile
     def load(self, profile, values=None, status=''):
+        validate_profile(profile)
+        prepared = self._prepare_values(profile, values or {})
         self.profile = profile
         n, c = len(profile.registers), len(profile.chips)
         self.val = [[None] * n for _ in range(c)]
@@ -547,35 +690,93 @@ class Session:
         self.snapshots = []
         for chip in profile.chips:
             self.links.ensure(chip.link)
-        if values:
-            self.apply_values(values)
+        self._apply_prepared(prepared)
         self.sel = ('reg', 0)
         self.emit('profile')
         self.say(status or 'Loaded %s · %d registers on %d chip%s' % (
             profile.name, n, c, '' if c == 1 else 's'))
 
-    def apply_values(self, values):
-        """values: {chip label: {addr: value or (value, mask)}}; they become unsent edits."""
-        for k, chip in enumerate(self.profile.chips):
+    @staticmethod
+    def _prepare_values(profile, values):
+        prepared = []
+        for k, chip in enumerate(profile.chips):
             for addr, v in values.get(chip.label, {}).items():
-                i = self.profile.index(int(addr))
+                i = profile.index(int(addr))
                 if i < 0:
                     continue
-                reg = self.profile.registers[i]
+                reg = profile.registers[i]
+                if reg.ro or v is None:
+                    continue
                 m = reg.full
                 if isinstance(v, (list, tuple)):
                     v, m = v
-                m &= reg.full
-                cur = self.val[k][i] or 0
-                self.val[k][i] = (cur & ~m) | (int(v) & m)
-                self.touched[k][i] |= m
+                v, m = int(v), int(m)
+                if not 0 <= v <= reg.full or not 0 <= m <= reg.full:
+                    raise ValueError('Value or mask out of range for A%d.' % reg.addr)
+                if m:
+                    prepared.append((k, i, v, m))
+        return prepared
+
+    def _apply_prepared(self, prepared):
+        for k, i, v, mask in prepared:
+            cur = self.val[k][i] or 0
+            self.val[k][i] = (cur & ~mask) | (v & mask)
+            self.touched[k][i] |= mask
+
+    def apply_values(self, values):
+        """Accept legacy integers and masked [value, mask] values atomically."""
+        self._apply_prepared(self._prepare_values(self.profile, values))
+
+    def known_mask(self, k, i):
+        return self.reg(i).full if self.chipv[k][i] is not None else self.touched[k][i]
+
+    def unconfirmed_mask(self, k, i):
+        """Bits shown without being confirmed: the last known value after the link dropped,
+        or bits around a partial edit of a register never read.  The GUI dims them."""
+        if self.val[k][i] is None or self.chipv[k][i] is not None:
+            return 0
+        return self.reg(i).full & ~self.touched[k][i]
 
     def values_dict(self, only_known=True):
         out = OrderedDict()
         for k, chip in enumerate(self.profile.chips):
-            out[chip.label] = OrderedDict((str(r.addr), self.val[k][i]) for i, r in enumerate(self.profile.registers)
-                                          if not (only_known and self.val[k][i] is None))
+            row = out[chip.label] = OrderedDict()
+            for i, r in enumerate(self.profile.registers):
+                if r.ro:
+                    continue
+                v, mask = self.val[k][i], self.known_mask(k, i)
+                if v is None or not mask:
+                    if not only_known:
+                        row[str(r.addr)] = None
+                else:
+                    row[str(r.addr)] = v if mask == r.full else [v & mask, mask]
         return out
+
+    def _invalidate_chip(self, k, restore=False, forget=False):
+        """The chip's contents are no longer confirmed; unsent bits stay unsent.
+
+        By default shown values stay as the last known ones (a dropped link does not change
+        the chip).  restore: the chip was reset, so values known before become unsent changes
+        and the rest is cleared.  forget: the old observations never came from this chip.
+        """
+        for i, reg in enumerate(self.profile.registers):
+            v, cv, mask = self.val[k][i], self.chipv[k][i], self.touched[k][i]
+            if restore and v is not None and not reg.ro:
+                mask = self.known_mask(k, i)
+            elif v == cv or reg.ro:
+                mask = 0
+            self.chipv[k][i] = None
+            self.touched[k][i] = mask
+            if restore or forget:
+                self.val[k][i] = v & mask if v is not None and mask else None
+
+    def _link_changed(self, link_id, forget=False):
+        if self.profile is None:
+            return
+        for k, chip in enumerate(self.profile.chips):
+            if chip.link == link_id:
+                self._invalidate_chip(k, forget=forget)
+        self.emit('links', 'values')
 
     # -- queries
     def reg(self, i):
@@ -590,7 +791,10 @@ class Session:
 
     def pending(self, k, i):
         v = self.val[k][i]
-        return v is not None and not self.reg(i).ro and v != self.chipv[k][i]
+        if v is None or self.reg(i).ro:
+            return False
+        cv = self.chipv[k][i]
+        return bool(self.touched[k][i]) if cv is None else v != cv     # a last known value is not unsent
 
     def pending_count(self, online_only=False):
         n = 0
@@ -616,6 +820,12 @@ class Session:
         if 0 <= wi < len(self.profile.watches):
             self.sel = ('watch', wi)
             self.emit('select')
+
+    def select_group(self, gi):
+        if 0 <= gi < len(self.profile.groups):
+            self.pick = None
+            self.sel = ('group', gi)
+            self.emit('select', 'pick')
 
     def set_chip(self, k):
         if 0 <= k < len(self.profile.chips) and k != self.chip:
@@ -673,12 +883,15 @@ class Session:
 
     def copy_to_all(self, i):
         v = self.val[self.chip][i]
+        mask = self.known_mask(self.chip, i)
         if v is None:
             return
+        if not mask:
+            return self.say('A%d: the value shown is not confirmed · read it first' % self.reg(i).addr)
         try:
             for k in range(len(self.profile.chips)):
                 if k != self.chip:
-                    self._edit(k, i, v, self.reg(i).full)
+                    self._edit(k, i, v, mask)
             self.say('Copied %s A%d to all chips%s' % (self.profile.chips[self.chip].label, self.reg(i).addr,
                                                       '' if self.auto else ' · not sent yet'))
         finally:
@@ -692,6 +905,10 @@ class Session:
         reg = self.reg(i)
         if reg.fields or w == reg.width:
             return
+        if not 1 <= w <= (11 if self.profile.protocol == CA else 13):
+            return self.say('Unsupported register width for this protocol.')
+        if any(a == reg.addr and b >= w for watch in self.profile.watches for a, b in watch.bits):
+            return self.say('Edit watches using the high bits before reducing this width.')
         reg.width = w
         for rows in (self.val, self.chipv):
             for row in rows:
@@ -702,7 +919,10 @@ class Session:
         self.emit('layout')
 
     def discard(self):
-        self.val = [list(row) for row in self.chipv]
+        for k, row in enumerate(self.chipv):
+            for i, cv in enumerate(row):
+                if cv is not None or self.touched[k][i]:
+                    self.val[k][i] = cv     # an edited unconfirmed register goes back to unknown
         self.touched = [[0] * len(row) for row in self.chipv]
         self.say('Unsent changes discarded')
         self.emit('values')
@@ -722,10 +942,12 @@ class Session:
                 self.touched[k][i] = 0
 
     def read_reg(self, k, i):
+        self._check_cancel()
         chip, reg = self.profile.chips[k], self.reg(i)
         self._got(k, i, self.chip_link(k).read(chip, reg, self.profile.protocol))
 
     def write_reg(self, k, i):
+        self._check_cancel()
         chip, reg = self.profile.chips[k], self.reg(i)
         v = self.val[k][i]
         if reg.ro or v is None:
@@ -810,15 +1032,85 @@ class Session:
 
     def reset_chips(self):
         done = []
-        for k, chip in enumerate(self.profile.chips):
-            if self.online(k):
-                self.chip_link(k).reset(chip, self.profile.protocol)
-                done.append(chip.label)
-        self.chipv = [[None] * len(row) for row in self.chipv]
-        self.touched = [[(r.full if v is not None else 0) for r, v in zip(self.profile.registers, row)]
-                        for row in self.val]
-        self.say('RST  cmd 7 sent to %s' % (', '.join(done) or 'no chip (nothing connected)'), True)
-        self.emit('values')
+        try:
+            for k, chip in enumerate(self.profile.chips):
+                if self.online(k):
+                    self._check_cancel()
+                    try:
+                        self.chip_link(k).reset(chip, self.profile.protocol)
+                        done.append(chip.label)
+                    finally:
+                        # A failed reply cannot prove whether reset reached the chip.
+                        self._invalidate_chip(k, restore=True)
+            self.say('RST  cmd 7 sent to %s' % (', '.join(done) or 'no chip (nothing connected)'), True)
+        finally:
+            self.emit('values')
+
+    # -- whole-register groups
+    def save_group(self, name, text, gi=None):
+        group = validate_group(self.profile, RegisterGroup(name.strip(), parse_register_range(text)))
+        if gi is None:
+            gi = len(self.profile.groups)
+            self.profile.groups.append(group)
+        else:
+            self.profile.groups[gi] = group
+        self.pick = None
+        self.sel = ('group', gi)
+        self.emit('groups', 'select', 'pick')
+        self.say('Saved register group %s · %d registers' % (group.name, len(group.addresses)))
+
+    def delete_group(self, gi):
+        self.profile.groups.pop(gi)
+        self.sel = ('reg', 0)
+        self.emit('groups', 'select')
+
+    def read_group(self, gi, all_chips=False):
+        self._group_io(gi, all_chips, write=False)
+
+    def write_group(self, gi, all_chips=False):
+        self._group_io(gi, all_chips, write=True)
+
+    def _group_io(self, gi, all_chips, write):
+        group = validate_group(self.profile, self.profile.groups[gi])
+        chips = range(len(self.profile.chips)) if all_chips else [self.chip]
+        n, ro, unset, unconfirmed, offline = 0, 0, 0, 0, []
+        mode = 'W' if write else 'R'
+        try:
+            for k in chips:
+                self._check_cancel()
+                if not self.online(k):
+                    offline.append(self.profile.chips[k].label)
+                    continue
+                for addr in group.addresses:
+                    i = self.profile.index(addr)
+                    if write and self.reg(i).ro:
+                        ro += 1
+                        continue
+                    if write and self.val[k][i] is None:
+                        unset += 1
+                        continue
+                    if write and not self.known_mask(k, i):
+                        unconfirmed += 1        # only a last known value: nothing to send
+                        continue
+                    # Explicit group writes resend every known writable value, even if in sync.
+                    (self.write_reg if write else self.read_reg)(k, i)
+                    n += 1
+            skipped = []
+            if ro:
+                skipped.append('%d read-only' % ro)
+            if unset:
+                skipped.append('%d unset' % unset)
+            if unconfirmed:
+                skipped.append('%d unconfirmed (read first)' % unconfirmed)
+            if offline:
+                skipped.append('%s offline' % ', '.join(offline))
+            self.say('%s  %s · %d registers %s%s' % (mode, group.name, n, 'written' if write else 'read',
+                     ' · skipped ' + ', '.join(skipped) if skipped else ''), True)
+        except Exception:
+            self.say('%s  %s · stopped after %d registers' % (mode, group.name, n), True)
+            raise
+        finally:
+            self.emit('values')
 
     # -- watches
     def watch_raw(self, w, k=None):
@@ -830,6 +1122,21 @@ class Session:
             if v is not None and (v >> b) & 1:
                 raw |= 1 << n
         return raw
+
+    def watch_known(self, w, k=None):
+        k = self.chip if k is None else k
+        return all(self.profile.index(a) >= 0 and
+                   self.known_mask(k, self.profile.index(a)) & (1 << b) for a, b in w.bits)
+
+    def watch_shown(self, w, k=None):
+        """Every bit has a value to show, confirmed or last known."""
+        k = self.chip if k is None else k
+        return all(self.profile.index(a) >= 0 and self.val[k][self.profile.index(a)] is not None
+                   for a, _b in w.bits)
+
+    def toggle_watch_bit(self, wi, bit):
+        a, b = self.profile.watches[wi].bits[bit]
+        self.toggle_bit(self.profile.index(a), b)
 
     def watch_regs(self, w):
         """Register indices a watch touches, most significant first."""
@@ -857,11 +1164,9 @@ class Session:
             for i, (v, m) in per.items():
                 self._edit(k, i, v, m)
             if auto and self.online(k):
-                for i in per:
-                    if self.pending(k, i):
-                        self.write_reg(k, i)
+                n = sum(1 for i in per if self.pending(k, i) and self.write_reg(k, i))
                 self.say('W  %s  %s = %s  (%d register%s)  ok' % (self.profile.chips[k].label, w.name, w.fmt(raw),
-                                                                   len(per), '' if len(per) == 1 else 's'), True)
+                                                                   n, '' if n == 1 else 's'), True)
             elif auto:
                 self.say('%s kept unsent · %s' % (w.name, self._offline_msg(k)))
         finally:
@@ -904,6 +1209,8 @@ class Session:
 
     def delete_watch(self, wi):
         w = self.profile.watches.pop(wi)
+        if w.src == 'names' and w.name not in self.profile.hidden_watches:
+            self.profile.hidden_watches.append(w.name)
         regs = self.watch_regs(w)
         self.pick = None
         self.sel = ('reg', regs[0] if regs else 0)
@@ -926,6 +1233,12 @@ class Session:
     def cancel_pick(self):
         self.pick = None
         self.emit('pick')
+
+    def toggle_pick(self):
+        if self.pick is None:
+            self.start_pick()
+        else:
+            self.cancel_pick()
 
     def _set_seq(self, seq):
         self.pick['seq'] = seq
@@ -987,6 +1300,9 @@ class Session:
         idx = edit if edit is not None else len(self.profile.watches)
         w.name = w.name or 'watch_%d' % (idx + 1)
         if edit is not None:
+            old = self.profile.watches[edit]
+            if old.src == 'names' and old.name not in self.profile.hidden_watches:
+                self.profile.hidden_watches.append(old.name)
             self.profile.watches[edit] = w
         else:
             self.profile.watches.append(w)
@@ -1013,14 +1329,15 @@ class Session:
 
 
 def save_values(session, path):
-    data = OrderedDict([('format', 'spi-values/1'), ('profile', session.profile.name),
+    data = OrderedDict([('format', 'spi-values/2'), ('profile', session.profile.name),
                         ('saved', time.strftime('%Y-%m-%d %H:%M:%S')), ('chips', session.values_dict())])
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(data, f, indent=1, ensure_ascii=False)
+    _save_json(data, path)
 
 
 def load_values(path):
     with open(path, 'r', encoding='utf-8') as f:
         data = json.load(f)
+    if data.get('format', 'spi-values/1') not in ('spi-values/1', 'spi-values/2'):
+        raise ValueError('Not a SPI values file.')
     return {label: {int(a): v for a, v in regs.items() if v is not None}
             for label, regs in data.get('chips', {}).items()}

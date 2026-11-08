@@ -13,7 +13,8 @@ from spi_links import LinkSet, LinkError  # noqa: E402
 
 def table_rows(name):
     import FileIO
-    data, _ = FileIO.load(os.path.join(ROOT, name))
+    filename = 'fband.csv' if name.startswith('202105TO_') else name
+    data, _ = FileIO.load(os.path.join(ROOT, 'tests', 'fixtures', filename))
     return data.to_dict('records')
 
 
@@ -54,6 +55,7 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(w.fmt(3), '1.5')
 
 
+@unittest.skipUnless(os.path.isdir(os.path.join(ROOT, 'tests', 'fixtures')), 'lab tables are kept out of the repository')
 class ImportTests(unittest.TestCase):
     def test_1020(self):
         p, values = m.profile_from_table(table_rows('1020.csv'), '1020')
@@ -83,6 +85,27 @@ class ImportTests(unittest.TestCase):
         self.assertIsNotNone(v45.scaled_field())
         s = session_for(p, values)
         self.assertTrue(s.pending(0, p.index(31)))       # preset values are unsent until written
+
+
+class LegacyTableTests(unittest.TestCase):
+    def test_ca_field_on_bit_10_widens_the_register(self):
+        row = {'Term': '', 'SS': '0', 'CAddr': '1', 'RegSize': '13'}       # 13: the old GUI's default
+        rows = [dict(row, Addr='3', Pos='1', Size='11', Name='wide'),
+                dict(row, Addr='4', Pos='1', Size='13', Name='too_wide'),
+                dict(row, Addr='5')]
+        p, _values = m.profile_from_table(rows, 'ca')
+        self.assertEqual({r.addr: r.width for r in p.registers}, {3: 11, 4: 11, 5: 10})
+        self.assertEqual(p.registers[1].fields[0].width, 11)
+
+    def test_upper_case_extension_loads(self):
+        import FileIO
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'TABLE.CSV')
+            with open(path, 'w') as f:
+                f.write('SS,Addr,Name\n0,1,x\n')
+            data, _ = FileIO.load(path)
+            os.remove(path)                                 # not left open (locked on Windows)
+        self.assertEqual(list(data['Addr']), ['1'])
 
 
 class SessionTests(unittest.TestCase):
