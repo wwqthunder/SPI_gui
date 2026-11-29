@@ -388,6 +388,101 @@ class WorkerGui(unittest.TestCase):
         step.setValue(5)                                    # a refresh from outside clears the red frame
         self.assertFalse(step.edit.property('bad'))
 
+    def test_edit_layout_adds_moves_and_deletes_registers(self):
+        win, s = self.win, self.win.s
+        win.run(s.read_all)
+        self.idle()
+        before = list(s.val[0])
+        win.edit_action.trigger()
+        self.assertTrue(win.tiles.editing)
+        self.assertIs(win.insp_stack.currentWidget(), win.layout_insp)
+        bit = win.tiles.geo[1]['bits'][-1]
+        QtTest.QTest.mouseClick(win.tiles, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, bit[1].center())
+        self.assertEqual(s.sel, ('reg', 1))                 # a click selects; the value stays
+        self.assertEqual(s.val[0], before)
+        QtTest.QTest.mouseClick(win.tiles, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, win.tiles.add_rect.center())
+        self.assertEqual([r.addr for r in s.profile.registers], [1, 2, 3, 4, 5])
+        self.assertEqual(s.sel, ('reg', 4))
+        self.assertIn('•', win.prof_label.text())           # unsaved layout
+        insp = win.layout_insp
+        insp.addr.setText('A9')
+        insp.addr.editingFinished.emit()
+        self.assertEqual(s.profile.registers[4].addr, 9)
+        insp.width._set(8)
+        self.assertEqual(s.profile.registers[4].width, 8)
+        insp.addr.setText('A1')                             # taken: refused, marked red
+        insp.addr.editingFinished.emit()
+        self.assertTrue(insp.addr.property('bad'))
+        self.assertEqual(s.profile.registers[4].addr, 9)
+        insp._add_field()
+        self.assertEqual(s.profile.registers[4].fields[0].width, 8)
+        insp.rows[0]['name'].setText('DAC<7:0>')
+        insp.rows[0]['vmax'].setText('1.2')
+        insp.rows[0]['name'].editingFinished.emit()
+        f = s.profile.registers[4].fields[0]
+        self.assertEqual((f.name, f.vmax), ('DAC<7:0>', 1.2))
+        with patch.object(QtWidgets.QMessageBox, 'question', return_value=QtWidgets.QMessageBox.Yes):
+            win.delete_register(4)
+        self.assertEqual([r.addr for r in s.profile.registers], [1, 2, 3, 4])
+        self.assertEqual(s.val[0], before)                  # values stayed with their registers
+        win.edit_action.trigger()
+        self.assertFalse(win.tiles.editing)
+        self.assertIs(win.insp_stack.currentWidget(), win.reg_insp)
+        with patch.object(win, '_confirm_discard', return_value=False) as ask:
+            win.close()                                     # unsaved layout: asked, and kept open
+        ask.assert_called_once()
+        self.assertFalse(win._closing)
+        s.dirty = False
+
+    def test_profile_dialog_adds_a_chip_on_a_pico(self):
+        win, s = self.win, self.win.s
+        dialog = SpiControl.ProfileDialog(s, win.links, win)
+        self.addCleanup(dialog.deleteLater)
+        dialog._new_chip()
+        dialog.rows[-1]['link'].setCurrentText('Pico #7')
+        dialog.name.setText('two chips')
+        dialog._save()
+        self.assertEqual(dialog.result(), QtWidgets.QDialog.Accepted)
+        self.assertEqual([(c.label, c.link, c.ss) for c in s.profile.chips], [('SS0', 'ni', 0), ('SS1', 'pico:#7', 1)])
+        self.assertEqual(s.profile.name, 'two chips')
+        self.assertEqual(len(win.chip_group.buttons()), 2)
+        s.dirty = False
+
+    def test_find_copy_and_paste(self):
+        win, s = self.win, self.win.s
+        win.run(s.read_all)
+        self.idle()
+        win.find_edit.setText('A3')
+        win.find_edit.returnPressed.emit()
+        self.assertEqual(s.sel, ('reg', 2))
+        win.find('bits')
+        self.assertEqual(s.sel, ('watch', 0))
+        win.find('no-such-name')
+        self.assertIn('Nothing matches', s.status)
+        s.select_reg(0)
+        win.copy_action.trigger()
+        self.assertEqual(APP.clipboard().text(), str(s.val[0][0]))
+        APP.clipboard().setText('3\n4\n')
+        win.paste_action.trigger()
+        self.assertEqual(s.val[0][:2], [3, 4])
+        self.assertTrue(s.pending(0, 1))
+
+    def test_check_for_updates_runs_off_the_gui_thread(self):
+        import updater
+        with patch.object(updater, 'check_update', return_value=False), \
+                patch.object(QtWidgets.QMessageBox, 'information') as info:
+            self.win.check_updates(silent=False)
+            until(lambda: info.called)
+        self.assertFalse(self.win._updating)
+        with patch.object(updater, 'check_update', return_value=True), \
+                patch.object(updater, 'update_main', return_value=True), \
+                patch.object(QtWidgets.QMessageBox, 'question', return_value=QtWidgets.QMessageBox.Yes), \
+                patch.object(QtWidgets.QMessageBox, 'information') as info:
+            self.win.check_updates()
+            until(lambda: info.called)
+        self.assertIn('restart', self.win.s.status)
+        self.assertFalse(self.win._updating)
+
     def test_last_known_values_in_group_and_watch_inspectors(self):
         win, s = self.win, self.win.s
         win.run(s.read_all)

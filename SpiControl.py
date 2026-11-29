@@ -7,6 +7,7 @@ spi_widgets + spi_panels (GUI).  The old GuiMain.py is untouched.
 """
 import os
 import sys
+import threading
 import traceback
 
 from PyQt5 import QtCore, QtGui, QtWidgets
@@ -15,8 +16,8 @@ from PyQt5.QtCore import Qt
 import spi_model as m
 from spi_links import LinkError, LinkSet
 from spi_worker import IoRunner
-from spi_panels import (LinksPanel, PickPanel, RegisterInspector, Rail, WatchInspector,
-                        RegisterGroupDialog, RegisterGroupInspector, button, hbox, label)
+from spi_panels import (AddRegistersDialog, LayoutInspector, LinksPanel, PickPanel, ProfileDialog, RegisterInspector,
+                        Rail, WatchInspector, RegisterGroupDialog, RegisterGroupInspector, button, hbox, label)
 from spi_widgets import QSS, AutoWriteButton, BitsMap, LinksButton, TileGrid, dot_icon, set_prop
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -48,8 +49,14 @@ class InputBlocker(QtCore.QObject):
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    update_checked = QtCore.pyqtSignal(bool, bool)      # newer release found, silent check
+    update_finished = QtCore.pyqtSignal(bool)
+
     def __init__(self, path=None):
         super().__init__()
+        self.editing = False                # Edit layout mode
+        self._find = ('', 0)                # last search text and which match it showed
+        self._updating = False
         ini = os.environ.get('SPICONTROL_INI')          # tests keep their settings out of the registry
         self.settings = (QtCore.QSettings(ini, QtCore.QSettings.IniFormat) if ini
                          else QtCore.QSettings('OkadaLab', 'SPIControl'))
@@ -72,6 +79,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.runner = IoRunner(self)
         self.runner.finished.connect(self._job_done)
         QtWidgets.QApplication.instance().aboutToQuit.connect(self.runner.application_quitting)
+        self.update_checked.connect(self._update_checked)
+        self.update_finished.connect(self._update_finished)
 
     # ------------------------------------------------------------ layout
     def _build(self):
@@ -125,6 +134,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self.prof_label = label('')
         self.prof_label.setStyleSheet('font-weight:600;')
         sl.addWidget(self.prof_label)
+        sl.addSpacing(8)
+        self.edit_btn = button('Edit layout', lambda: self.set_editing(self.edit_btn.isChecked()), checkable=True,
+                               tip='Add, delete and change registers, fields and chips (Ctrl+E)')
+        sl.addWidget(self.edit_btn)
+        sl.addSpacing(12)
+        self.find_edit = QtWidgets.QLineEdit()
+        self.find_edit.setPlaceholderText('Find register or field  (Ctrl+F)')
+        self.find_edit.setClearButtonEnabled(True)
+        self.find_edit.setFixedWidth(240)
+        self.find_model = QtCore.QStringListModel(self)
+        completer = QtWidgets.QCompleter(self.find_model, self)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchContains)
+        completer.activated[str].connect(self.find)
+        self.find_edit.setCompleter(completer)
+        self.find_edit.returnPressed.connect(lambda: self.find(self.find_edit.text()))
+        sl.addWidget(self.find_edit)
         sl.addStretch(1)
         self.chip_bar = QtWidgets.QWidget()
         self.chip_lay = QtWidgets.QHBoxLayout(self.chip_bar)
@@ -168,6 +194,7 @@ class MainWindow(QtWidgets.QMainWindow):
                        '<span style="color:#C8671F">●</span> unsent &nbsp; <b>≠</b> chips differ &nbsp; '
                        '<span style="color:#BDB8AC">- - -</span> click to type', 'Muted', wrap=True)
         self.tiles = TileGrid(self.s, self.run, scale=self.settings.value('tile_scale', 1.0, type=float))
+        self.tiles.addRequested.connect(self.add_register)
         self.zoom_label = label('', 'Muted', mono_pt=8.5)
         self.zoom_label.setFixedWidth(40)
         self.zoom_label.setAlignment(Qt.AlignCenter)
@@ -216,9 +243,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.reg_insp = RegisterInspector(self.s, self.run)
         self.watch_insp = WatchInspector(self.s, self.run)
         self.group_insp = RegisterGroupInspector(self.s, self)
+        self.layout_insp = LayoutInspector(self.s, self)
         self.insp_stack.addWidget(self.reg_insp)
         self.insp_stack.addWidget(self.watch_insp)
         self.insp_stack.addWidget(self.group_insp)
+        self.insp_stack.addWidget(self.layout_insp)
         il.addWidget(self.insp_stack)
         il.addStretch(1)
         insp_scroll = self.insp_scroll = QtWidgets.QScrollArea()
@@ -270,7 +299,16 @@ class MainWindow(QtWidgets.QMainWindow):
         action(registers, 'Read all chips', lambda: self.run(self.s.read_all), 'F5')
         action(registers, 'Write pending changes', lambda: self.run(self.s.write_all), 'F9')
         registers.addSeparator()
-        action(registers, 'Pick bits / exit picking', self.s.toggle_pick, 'Ctrl+P')
+        self.copy_action = action(registers, 'Copy value', self.copy_value, QtGui.QKeySequence.Copy)
+        self.paste_action = action(registers, 'Paste values', self.paste_values, QtGui.QKeySequence.Paste)
+        action(registers, 'Find register or field', self.focus_find, QtGui.QKeySequence.Find)
+        registers.addSeparator()
+        self.edit_action = action(registers, 'Edit layout', lambda: self.set_editing(not self.editing), 'Ctrl+E')
+        self.edit_action.setCheckable(True)
+        action(registers, 'Add registers…', self.add_registers_dialog)
+        action(registers, 'Profile and chips…', self.profile_dialog)
+        registers.addSeparator()
+        action(registers, 'Pick bits / exit picking', self.toggle_pick, 'Ctrl+P')
         self.exit_pick_action = action(registers, 'Exit picking', self.s.cancel_pick, 'Esc')
         registers.addSeparator()
         action(registers, 'New register group…', self.new_group, 'Ctrl+G')
@@ -280,6 +318,161 @@ class MainWindow(QtWidgets.QMainWindow):
         view = bar.addMenu('&View')
         action(view, 'Register tiles', lambda: self.set_view(0), 'Ctrl+1')
         action(view, 'Bits overview', lambda: self.set_view(1), 'Ctrl+2')
+        help_menu = bar.addMenu('&Help')
+        action(help_menu, 'Check for updates…', lambda: self.check_updates(silent=False))
+
+    # ------------------------------------------------------------ layout editing
+    def set_editing(self, on):
+        """Edit layout mode: tiles select instead of changing values, a "+" tile adds a register
+        and the inspector edits the selected register's layout."""
+        on = bool(on)
+        if on:
+            self.s.cancel_pick()
+        self.editing = self.tiles.editing = on
+        self.edit_btn.setChecked(on)
+        self.edit_btn.setText('Done editing' if on else 'Edit layout')
+        self.edit_btn.setProperty('primary', on)
+        self.edit_btn.style().unpolish(self.edit_btn)
+        self.edit_btn.style().polish(self.edit_btn)
+        self.edit_action.setChecked(on)
+        self.tiles.relayout()
+        self._refresh_inspector({'layout'})
+        if on:
+            self.set_view(0)
+            self.s.say('Editing the layout · click a tile to change it, + to add one · values stay with their register')
+
+    def toggle_pick(self):
+        if self.editing:
+            self.set_editing(False)
+        self.s.toggle_pick()
+
+    def _selected_reg(self):
+        return self.s.sel[1] if self.s.sel[0] == 'reg' else None
+
+    def add_register(self):
+        if self.run(self.s.add_register, self._selected_reg()) is None:
+            self.tiles.ensure_visible(self.s.sel[1])
+
+    def add_registers_dialog(self):
+        if self.runner.busy:
+            return
+        dialog = AddRegistersDialog(self.s, self)
+        try:
+            if dialog.exec_():
+                self.tiles.ensure_visible(self.s.sel[1])
+        finally:
+            dialog.deleteLater()
+
+    def profile_dialog(self):
+        if self.runner.busy:
+            return
+        dialog = ProfileDialog(self.s, self.links, self)
+        try:
+            dialog.exec_()
+        finally:
+            dialog.deleteLater()
+
+    def delete_register(self, i):
+        if i is None or self.runner.busy:
+            return
+        reg = self.s.reg(i)
+        watches, groups = self.s.layout_refs([i])
+        text = 'Delete A%d %s?' % (reg.addr, reg.title())
+        if watches:
+            text += '\n\nWatches using it are deleted too: %s' % ', '.join(watches)
+        if groups:
+            text += '\n\nIt is removed from the group%s %s.' % ('s' if len(groups) > 1 else '', ', '.join(groups))
+        if QtWidgets.QMessageBox.question(self, 'Delete register', text) == QtWidgets.QMessageBox.Yes:
+            self.run(self.s.delete_registers, [i])
+
+    # ------------------------------------------------------------ find, copy, paste
+    def focus_find(self):
+        self.find_edit.setFocus()
+        self.find_edit.selectAll()
+
+    def find(self, text):
+        """Select the first match; Enter again with the same text shows the next one."""
+        hits = self.s.find(text)
+        if not hits:
+            self._find = ('', 0)
+            self.s.say('Nothing matches "%s"' % text.strip())
+            return
+        n = self._find[1] + 1 if self._find[0] == text else 0
+        self._find = (text, n)
+        kind, i = hits[n % len(hits)]
+        if kind == 'reg':
+            self.set_view(0)
+            self.s.select_reg(i)
+            self.tiles.ensure_visible(i)
+            self.s.say('A%d %s · match %d of %d%s' % (self.s.reg(i).addr, self.s.reg(i).title(), n % len(hits) + 1,
+                       len(hits), ' · Enter for the next' if len(hits) > 1 else ''))
+        else:
+            self.s.select_watch(i)
+            self.s.say('Watch %s · match %d of %d' % (self.s.profile.watches[i].name, n % len(hits) + 1, len(hits)))
+
+    def copy_value(self):
+        text = self.s.copy_text()
+        if not text:
+            self.s.say('Nothing to copy · read the value first')
+            return
+        QtWidgets.QApplication.clipboard().setText(text)
+        n = text.count('\n') + 1
+        self.s.say('Copied %s' % (text if n == 1 else '%d values' % n))
+
+    def paste_values(self):
+        text = QtWidgets.QApplication.clipboard().text()
+        if not text.strip():
+            self.s.say('The clipboard is empty')
+            return
+        self.run(self.s.paste_values, text)
+
+    # ------------------------------------------------------------ updates
+    def check_updates(self, silent=False):
+        """Ask GitHub for a newer release without freezing the window (the old Help ▸ Check Update)."""
+        if self._updating:
+            return
+        self._updating = True
+
+        def work():
+            import updater
+            newer = updater.check_update()
+            try:
+                self.update_checked.emit(newer, silent)
+            except RuntimeError:            # the window is gone
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_checked(self, newer, silent):
+        if not newer:
+            self._updating = False
+            if not silent:
+                QtWidgets.QMessageBox.information(self, 'Up to date', 'You are using the latest version.')
+            return
+        if QtWidgets.QMessageBox.question(self, 'Update available', 'A new version is available.\n'
+                                          'Update now? Restart SPI Control afterwards.') != QtWidgets.QMessageBox.Yes:
+            self._updating = False
+            return
+        self.s.say('Downloading the update…')
+
+        def work():
+            import updater
+            ok = bool(updater.update_main())
+            try:
+                self.update_finished.emit(ok)
+            except RuntimeError:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_finished(self, ok):
+        self._updating = False
+        if ok:
+            self.s.say('Update installed · restart SPI Control to use it')
+            QtWidgets.QMessageBox.information(self, 'Update complete', 'The update is installed.\n'
+                                              'Restart SPI Control to use the new version.')
+        else:
+            self.s.say('Update failed · nothing was changed')
+            QtWidgets.QMessageBox.warning(self, 'Update failed', 'The update failed; nothing was changed.\n'
+                                          'Please try again later.')
 
     def new_group(self):
         self.s.cancel_pick()
@@ -321,7 +514,7 @@ class MainWindow(QtWidgets.QMainWindow):
                      ('Save profile as…', self.save_profile_dialog, 'Ctrl+S'), None,
                      ('Save values…', self.save_values_dialog, None),
                      ('Load values…', self.load_values_dialog, None), None,
-                     ('New chip (A1–A64, 5-bit)', lambda: self.s.load(m.blank_profile()), None), None,
+                     ('New chip (A1–A64, 5-bit)', self.new_blank, None), None,
                      ('Quit', self.close, 'Ctrl+Q')):
             if item is None:
                 menu.addSeparator()
@@ -341,9 +534,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if kinds == {'status'}:
             self.status_text.setText(s.status)
             return
+        if kinds & {'profile', 'names', 'layout'}:
+            self._update_title()
+            self.find_model.setStringList(s.find_entries())
         if 'profile' in kinds:
-            self.prof_label.setText(s.profile.name)
-            self.setWindowTitle('SPI Control — %s' % s.profile.name)
             self._insp_key = None
             self.group_insp.gi = None
             self.group_insp.scope.setChecked(False)
@@ -377,6 +571,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_text.setText(s.status)
         if 'links' in kinds and self.links_panel.isVisible():
             self.links_panel.rebuild()
+
+    def _update_title(self):
+        name = self.s.profile.name + ('  •' if self.s.dirty else '')
+        self.prof_label.setText(name)
+        self.prof_label.setToolTip('Layout changed · File ▸ Save profile as… keeps it' if self.s.dirty else '')
+        self.setWindowTitle('SPI Control — %s' % name)
 
     def _refresh_header(self):
         s = self.s
@@ -445,6 +645,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.watch_insp.show_watch(n)
             else:
                 self.watch_insp.update_values()
+        elif self.editing:
+            self.insp_stack.setCurrentWidget(self.layout_insp)
+            i = n if kind == 'reg' and n < len(s.profile.registers) else 0
+            self._insp_key = ('l', i)
+            self.layout_insp.show_reg(i)
         else:
             self.insp_stack.setCurrentWidget(self.reg_insp)
             i = n if kind == 'reg' and n < len(s.profile.registers) else 0
@@ -466,7 +671,7 @@ class MainWindow(QtWidgets.QMainWindow):
             io_methods = {'read_one', 'write_one', 'read_all', 'write_all', 'reset_chips',
                           'read_watch', 'write_watch', 'read_group', 'write_group'}
             auto_methods = {'set_value', 'set_field', 'toggle_bit', 'type_value', 'copy_to_all',
-                            'set_watch', 'type_watch', 'toggle_watch_bit'}
+                            'set_watch', 'type_watch', 'toggle_watch_bit', 'paste_values'}
             if name in io_methods or (self.s.auto and name in auto_methods):
                 if name in ('type_value', 'type_watch'):
                     v, err = (m.parse_value(args[1], self.s.reg(args[0]).full) if name == 'type_value'
@@ -596,10 +801,29 @@ class MainWindow(QtWidgets.QMainWindow):
     def _dir(self):
         return self.settings.value('last_dir', HERE, type=str)
 
+    def _confirm_discard(self):
+        """True when the current profile may be replaced: no unsaved layout, saved now, or dropped."""
+        if not self.s.dirty:
+            return True
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Question, 'Unsaved layout',
+                                    'The layout of %s was changed. Save the profile first?' % self.s.profile.name,
+                                    QtWidgets.QMessageBox.Save | QtWidgets.QMessageBox.Discard |
+                                    QtWidgets.QMessageBox.Cancel, self)
+        answer = box.exec_()
+        if answer == QtWidgets.QMessageBox.Save:
+            return self.save_profile_dialog()
+        return answer == QtWidgets.QMessageBox.Discard
+
     def open_dialog(self):
+        if not self._confirm_discard():
+            return
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Open profile or old table', self._dir(), FILE_FILTER)
         if path:
             self.open_path(path)
+
+    def new_blank(self):
+        if self._confirm_discard():
+            self.s.load(m.blank_profile())
 
     def open_path(self, path, quiet=False):
         if self.runner is not None and (self.runner.busy or self._closing):
@@ -629,14 +853,18 @@ class MainWindow(QtWidgets.QMainWindow):
         p = self.s.profile
         start = p.path if p.path.lower().endswith('.json') else os.path.join(self._dir(), p.name + '.profile.json')
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Save profile', start, 'Profile (*.json)')
-        if path:
-            try:
-                m.save_profile(p, path)
-            except Exception as e:
-                self._show_error(e)
-            else:
-                self.settings.setValue('last_path', path)
-                self.s.say('Saved profile %s' % os.path.basename(path))
+        if not path:
+            return False
+        try:
+            m.save_profile(p, path)
+        except Exception as e:
+            self._show_error(e)
+            return False
+        self.settings.setValue('last_path', path)
+        self.s.dirty = False
+        self._update_title()
+        self.s.say('Saved profile %s' % os.path.basename(path))
+        return True
 
     def save_values_dialog(self):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Save values', os.path.join(
@@ -666,6 +894,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.links_panel.close()
             return super().closeEvent(e)
         e.ignore()
+        if not self._closing and not self._confirm_discard():
+            return
         self._closing = True
         self.links_panel.hide()
         if self.runner.busy:
@@ -693,6 +923,7 @@ def main():
     sys.excepthook = win.excepthook
     win.resize(1440, 900)
     win.show()
+    QtCore.QTimer.singleShot(1500, lambda: win.check_updates(silent=True))     # quiet unless one exists
     sys.exit(app.exec_())
 
 

@@ -154,7 +154,31 @@ registers outside the group are untouched. Offline chips are reported as skipped
 transfer stops the batch; **Stop after transfer** cancels between transfers. Group operations
 use the same serial worker as other IO.
 
-The menu bar contains **File**, **Connection**, **Registers**, and **View**. The header is
+### Editing the layout
+
+**Edit layout** (next to the profile name, or Ctrl+E) changes the profile itself, like the old
+table's Add / Delete rows and its Addr, RegSize, Pos, Size and Vol columns:
+
+* Clicking a tile selects it (values are not changed while editing); the **+** tile at the end adds a
+  register at the next free address. The inspector edits the selected register: address, width,
+  name, read-only, and its fields (name, lowest bit, width, optional voltage range). Each box applies
+  when you leave it; a rejected change is marked red and explained in the status bar.
+* **Add registers…** adds a range such as `A20-A40` of one width. **Delete register** also deletes
+  watches using it and drops it from groups (you are told which first).
+* **Profile and chips…** sets the profile name, the protocol (classic or chip address) and the chips:
+  label, link (NI, or a Pico by name — the old Term column), SS and CAddr.
+* Values stay with their register and chip through every edit; changing the protocol forgets them.
+  An edited layout is marked with • after the profile name, and closing or opening another profile
+  asks whether to save it first (File ▸ Save profile as…).
+
+**Find** (Ctrl+F, box in the sub bar) jumps to a register by address (`A12`, `12`) or by part of a
+register, field or watch name; Enter again shows the next match. **Copy value** (Ctrl+C) copies the
+selected register's value (a group: one line per register); **Paste values** (Ctrl+V) puts one value
+per line into the selected register and the ones after it (a group: its registers in order),
+skipping read-only registers — a column copied from Excel works. **Help ▸ Check for updates…** uses
+the same release-gated updater as GuiMain, and SPI Control checks quietly at start-up.
+
+The menu bar contains **File**, **Connection**, **Registers**, **View** and **Help**. The header is
 red when no profile links are connected, green when all are connected, amber when only some
 are connected, and blue in simulation mode. NI also has a dedicated status badge and a
 connect/disconnect button; simulation is explicitly labeled so it cannot be mistaken for

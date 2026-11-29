@@ -251,11 +251,14 @@ class TileGrid(QtWidgets.QWidget):
     """
     MIN_K, MAX_K = 0.6, 1.8
     scaleChanged = QtCore.pyqtSignal(float)
+    addRequested = QtCore.pyqtSignal()          # the "+" tile of the layout editor
 
     def __init__(self, session, run, scale=1.0, parent=None):
         super().__init__(parent)
         self.s = session
         self.run = run
+        self.editing = False                    # Edit layout: clicks select, values are not changed
+        self.add_rect = None
         self.geo = []
         self.hover = None
         self.edit_i = None
@@ -321,7 +324,13 @@ class TileGrid(QtWidgets.QWidget):
                 x, y = 0, y + self.tile_h + self.gap
             self.geo.append(self._tile_geo(QRect(x, y, tw, self.tile_h), reg))
             x += tw + self.gap
-        h = y + self.tile_h if regs else 0
+        self.add_rect = None
+        if self.editing:
+            tw = self.inner_narrow + 2 * self.pad
+            if x and x + tw > width:
+                x, y = 0, y + self.tile_h + self.gap
+            self.add_rect = QRect(x, y, tw, self.tile_h)
+        h = y + self.tile_h if regs or self.add_rect else 0
         if self.minimumHeight() != h:
             self.setMinimumHeight(h)
         self.update()
@@ -371,6 +380,16 @@ class TileGrid(QtWidgets.QWidget):
         for i, g in enumerate(self.geo):
             if g['rect'].intersects(clip):
                 self._paint_tile(p, i, g, k, online, i == sel_i, s.reg(i).addr in hl, picked)
+        if self.add_rect is not None and self.add_rect.intersects(clip):
+            r = QRectF(self.add_rect).adjusted(1, 1, -1, -1)
+            p.setPen(QtGui.QPen(QtGui.QColor(ACCENT if self.hover == 'add' else '#BDB8AC'), 1.2, Qt.DashLine))
+            p.setBrush(QtGui.QColor(ACCENT_SOFT if self.hover == 'add' else CARD))
+            p.drawRoundedRect(r, 6, 6)
+            p.setPen(QtGui.QColor(ACCENT))
+            p.setFont(self.f_val)
+            p.drawText(r.adjusted(0, 0, 0, -r.height() / 3), Qt.AlignCenter, '+')
+            p.setFont(self.f_name)
+            p.drawText(r.adjusted(0, r.height() / 3, 0, 0), Qt.AlignCenter, 'Add register')
         p.end()
 
     def _paint_tile(self, p, i, g, k, online, sel, hil, picked):
@@ -454,18 +473,25 @@ class TileGrid(QtWidgets.QWidget):
     def hit(self, pos):
         for i, g in enumerate(self.geo):
             if g['rect'].contains(pos):
+                if self.editing:
+                    return i, 'tile', None
                 for b, br in g['bits']:
                     if br.adjusted(-1, -3, 1, 3).contains(pos):
                         return i, 'bit', b
                 if g['value'].adjusted(-6, -2, 2, 3).contains(pos):
                     return i, 'value', None
                 return i, 'tile', None
+        if self.add_rect is not None and self.add_rect.contains(pos):
+            return None, 'add', None
         return None, None, None
 
     def mousePressEvent(self, e):
         if e.button() != Qt.LeftButton:
             return
         i, part, b = self.hit(e.pos())
+        if part == 'add':
+            self.addRequested.emit()
+            return
         if i is None:
             return
         self.setFocus()
@@ -484,16 +510,16 @@ class TileGrid(QtWidgets.QWidget):
 
     def mouseDoubleClickEvent(self, e):
         i, part, _b = self.hit(e.pos())
-        if i is not None and part == 'tile' and not self.s.reg(i).ro:
+        if i is not None and part == 'tile' and not self.s.reg(i).ro and not self.editing:
             self.open_editor(i)
 
     def mouseMoveEvent(self, e):
         i, part, b = self.hit(e.pos())
-        new = (i, b) if part == 'bit' else None
+        new = (i, b) if part == 'bit' else 'add' if part == 'add' else None
         if new != self.hover:
             self.hover = new
             self.update()
-        self.setCursor(Qt.PointingHandCursor if part in ('bit', 'value') else Qt.ArrowCursor)
+        self.setCursor(Qt.PointingHandCursor if part in ('bit', 'value', 'add') else Qt.ArrowCursor)
 
     def leaveEvent(self, e):
         if self.hover is not None:
@@ -513,10 +539,14 @@ class TileGrid(QtWidgets.QWidget):
 
     def tip(self, pos):
         i, part, b = self.hit(pos)
+        if part == 'add':
+            return 'Add a register at the next free address'
         if i is None:
             return ''
         s = self.s
         reg = s.reg(i)
+        if self.editing:
+            return 'A%d %s · click to change its address, width, name or fields' % (reg.addr, reg.title())
         v = s.val[s.chip][i]
         if part == 'bit':
             text = 'A%d bit %d' % (reg.addr, b)
@@ -554,7 +584,7 @@ class TileGrid(QtWidgets.QWidget):
                    if g['rect'].top() == want]
             if row:
                 s.select_reg(min(row)[1])
-        elif key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_F2) and not s.reg(i).ro:
+        elif key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_F2) and not s.reg(i).ro and not self.editing:
             self.open_editor(i)
         else:
             return super().keyPressEvent(e)

@@ -907,6 +907,412 @@ class RegisterGroupInspector(QtWidgets.QWidget):
             self.rows.addTopLevelItem(item)
 
 
+# ---------------------------------------------------------------- layout editing
+
+def _number(text, cast=int):
+    """'12', 'A12', '0x0C' -> 12; '' -> None; anything else raises ValueError."""
+    t = text.strip()
+    if not t:
+        return None
+    if cast is int:
+        return int(t[1:] if t[:1] in 'Aa' and t[1:].isdigit() else t, 0)
+    return cast(t)
+
+
+class LayoutInspector(QtWidgets.QWidget):
+    """Edit layout mode: address, width, name, read-only flag and fields of one register.
+
+    Each box applies when you leave it; a rejected change leaves the profile as it was and
+    the box marked red, with the reason in the status bar.
+    """
+    def __init__(self, session, win):
+        super().__init__()
+        self.s, self.win = session, win
+        self.i = None
+        self.key = None
+        self.rows = []
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        self.eyebrow = label('', 'Eyebrow')
+        lay.addWidget(self.eyebrow)
+        lay.addWidget(label('Changes apply when you leave a box. Values stay with their register.', 'Muted', wrap=True))
+
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        self.addr = QtWidgets.QLineEdit()
+        self.addr.setFont(mono(10, True))
+        self.addr.setToolTip('Register address: 12, A12 or 0x0C')
+        self.addr.editingFinished.connect(self._apply_addr)
+        self.width = Stepper(13)
+        self.width.valueChanged.connect(self._apply_width)
+        self.name = QtWidgets.QLineEdit()
+        self.name.setPlaceholderText('optional · field names are used otherwise')
+        self.name.editingFinished.connect(self._apply_name)
+        self.ro = Switch('Read-only')
+        self.ro.setToolTip('Read-only registers are read but never written')
+        self.ro.clicked.connect(lambda: self._apply(ro=self.ro.isChecked()))
+        for r, (text, w) in enumerate((('Address', self.addr), ('Width (bits)', self.width), ('Name', self.name))):
+            grid.addWidget(label(text, 'Muted'), r, 0)
+            grid.addWidget(w, r, 1)
+        grid.addWidget(self.ro, 3, 1)
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+
+        lay.addWidget(hbox(label('Fields', 'Muted'), None, button('+ Field', self._add_field)))
+        self.fields_hint = label('No fields: the whole register is one value. Bits count from 0 (least significant).',
+                                 'Muted', wrap=True)
+        lay.addWidget(self.fields_hint)
+        self.fields_box = QtWidgets.QVBoxLayout()
+        self.fields_box.setSpacing(6)
+        lay.addLayout(self.fields_box)
+
+        lay.addSpacing(6)
+        lay.addWidget(hbox(button('Insert register after', win.add_register), button('Add registers…', win.add_registers_dialog)))
+        lay.addWidget(hbox(button('Profile and chips…', win.profile_dialog), None))
+        self.delete_btn = button('Delete register', lambda: win.delete_register(self.i), danger=True)
+        lay.addWidget(hbox(None, self.delete_btn))
+        lay.addStretch(1)
+
+    # -- structure
+    def show_reg(self, i):
+        reg = self.s.reg(i)
+        self.i = i
+        key = (i, len(reg.fields))
+        if key != self.key:             # same register and field count: keep the boxes (and focus)
+            self.key = key
+            self._build_rows(reg)
+        self.update_values()
+
+    def _build_rows(self, reg):
+        while self.fields_box.count():
+            w = self.fields_box.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+        self.rows = []
+        for n in range(len(reg.fields)):
+            box = QtWidgets.QFrame()
+            box.setObjectName('Soft')
+            g = QtWidgets.QGridLayout(box)
+            g.setContentsMargins(10, 8, 8, 8)
+            g.setHorizontalSpacing(6)
+            g.setVerticalSpacing(4)
+            row = {'box': box}
+            for key, tip, width in (('name', 'Field name, e.g. FLL_en or DAC<9:0>', None), ('lo', 'Lowest bit', 34),
+                                    ('width', 'Number of bits', 34), ('vmin', 'Voltage at code 0', 52),
+                                    ('vmax', 'Voltage at the top code · empty: not a voltage', 52)):
+                e = QtWidgets.QLineEdit()
+                e.setToolTip(tip)
+                if width:
+                    e.setFixedWidth(width)
+                    e.setFont(mono(9))
+                e.editingFinished.connect(self._apply_fields)
+                row[key] = e
+            row['vmax'].setPlaceholderText('none')
+            drop = button('×', lambda n=n: self._drop_field(n), flat=True, tip='Remove this field')
+            drop.setFixedWidth(26)
+            g.addWidget(row['name'], 0, 0, 1, 6)
+            g.addWidget(drop, 0, 6)
+            g.addWidget(label('bit', 'Muted'), 1, 0)
+            g.addWidget(row['lo'], 1, 1)
+            g.addWidget(label('×', 'Muted'), 1, 2)
+            g.addWidget(row['width'], 1, 3)
+            g.addWidget(label('V', 'Muted'), 1, 4)
+            g.addWidget(hbox(row['vmin'], label('–', 'Muted'), row['vmax'], spacing=3), 1, 5, 1, 2)
+            self.fields_box.addWidget(box)
+            self.rows.append(row)
+
+    def update_values(self):
+        s = self.s
+        if self.i is None or self.i >= len(s.profile.registers):
+            return
+        reg = s.reg(self.i)
+        self.eyebrow.setText('LAYOUT · A%d · %d BITS' % (reg.addr, reg.width))
+        set_idle(self.addr, str(reg.addr))
+        self.width.setMaximum(11 if s.profile.protocol == m.CA else 13)
+        self.width.setValue(reg.width)
+        set_idle(self.name, reg.name)
+        self.ro.setChecked(reg.ro)
+        for row, f in zip(self.rows, reg.fields):
+            for key, text in (('name', f.name), ('lo', str(f.lo)), ('width', str(f.width)),
+                              ('vmin', '%g' % f.vmin if f.vmax is not None else ''),
+                              ('vmax', '' if f.vmax is None else '%g' % f.vmax)):
+                set_idle(row[key], text)
+                if not row[key].hasFocus():
+                    set_prop(row[key], 'bad', False)
+        self.fields_hint.setVisible(not reg.fields)
+        self.delete_btn.setEnabled(len(s.profile.registers) > 1)
+        for w in (self.addr, self.name):
+            if not w.hasFocus():
+                set_prop(w, 'bad', False)
+
+    # -- applying
+    def _apply(self, widget=None, **change):
+        i = self.i
+        err = self.win.run(lambda: self.s.set_register(i, **change))
+        if widget is not None:
+            set_prop(widget, 'bad', bool(err))
+        return err
+
+    def _apply_addr(self):
+        reg = self.s.reg(self.i)
+        try:
+            addr = _number(self.addr.text())
+        except ValueError:
+            addr = -1
+        if addr == reg.addr:
+            return
+        if addr is None or addr < 0:
+            set_prop(self.addr, 'bad', True)
+            self.s.say('Type an address such as 12, A12 or 0x0C.')
+            return
+        self._apply(self.addr, addr=addr)
+
+    def _apply_width(self, w):
+        if w != self.s.reg(self.i).width:
+            if w < 1:
+                self.width.setValue(self.s.reg(self.i).width)
+                return
+            if self._apply(width=w):
+                self.width.setValue(self.s.reg(self.i).width)
+
+    def _apply_name(self):
+        if self.name.text().strip() != self.s.reg(self.i).name:
+            self._apply(self.name, name=self.name.text())
+
+    def _fields_from_rows(self):
+        fields = []
+        for row in self.rows:
+            try:
+                lo, width = _number(row['lo'].text()), _number(row['width'].text())
+                vmin = _number(row['vmin'].text(), float) or 0.0
+                vmax = _number(row['vmax'].text(), float)
+                if lo is None or width is None:
+                    raise ValueError
+            except ValueError:
+                for key in ('lo', 'width', 'vmin', 'vmax'):
+                    set_prop(row[key], 'bad', True)
+                self.s.say('Field bits and widths are whole numbers; voltages are numbers or empty.')
+                return None
+            fields.append((row['name'].text(), lo, width, vmin, vmax))
+        return fields
+
+    def _apply_fields(self):
+        if self.i is None:
+            return
+        fields = self._fields_from_rows()
+        if fields is None:
+            return
+        reg = self.s.reg(self.i)
+        if fields == [(f.name, f.lo, f.width, f.vmin if f.vmax is not None else 0.0, f.vmax) for f in reg.fields]:
+            return
+        err = self.win.run(self.s.set_fields, self.i, fields)
+        for row in self.rows:
+            for key in ('name', 'lo', 'width', 'vmin', 'vmax'):
+                set_prop(row[key], 'bad', bool(err))
+
+    def _add_field(self):
+        reg = self.s.reg(self.i)
+        free = [b for b in range(reg.width) if reg.fields and reg.field_at(b) is None]
+        if reg.fields and not free:
+            return self.s.say('Every bit of A%d already belongs to a field · widen the register first.' % reg.addr)
+        fields = [(f.name, f.lo, f.width, f.vmin, f.vmax) for f in reg.fields]
+        lo = free[0] if reg.fields else 0
+        width = 1 if reg.fields else reg.width      # the first field covers the whole register
+        fields.append(('A%d_%d' % (reg.addr, lo) if width == 1 else 'A%d<%d:0>' % (reg.addr, width - 1),
+                       lo, width, 0.0, None))
+        self.win.run(self.s.set_fields, self.i, fields)
+
+    def _drop_field(self, n):
+        reg = self.s.reg(self.i)
+        fields = [(f.name, f.lo, f.width, f.vmin, f.vmax) for k, f in enumerate(reg.fields) if k != n]
+        self.win.run(self.s.set_fields, self.i, fields)
+
+
+class AddRegistersDialog(QtWidgets.QDialog):
+    """Several registers at once, e.g. A20-A40 of one width (like the profile's "1-60")."""
+    def __init__(self, session, parent=None):
+        super().__init__(parent)
+        self.s = session
+        self.setWindowTitle('Add registers')
+        self.setMinimumWidth(400)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(label('Register addresses · both ends included'))
+        self.addrs = QtWidgets.QLineEdit()
+        self.addrs.setPlaceholderText('A20-A40, A50')
+        lay.addWidget(self.addrs)
+        self.width = Stepper(11 if session.profile.protocol == m.CA else 13)
+        sel = session.sel[1] if session.sel[0] == 'reg' else 0
+        self.width.setValue(session.reg(sel).width)
+        self.ro = Switch('Read-only')
+        lay.addWidget(hbox(label('Width (bits)'), self.width, 16, self.ro, None))
+        lay.addWidget(label('Existing addresses are left as they are.', 'Muted', wrap=True))
+        self.preview = label('', wrap=True)
+        lay.addWidget(self.preview)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        self.ok_btn = buttons.button(QtWidgets.QDialogButtonBox.Ok)
+        self.ok_btn.setText('Add')
+        buttons.accepted.connect(self._add)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+        self.addrs.textChanged.connect(self._validate)
+        self._validate()
+
+    def _validate(self):
+        try:
+            addrs = m.parse_register_range(self.addrs.text()) if self.addrs.text().strip() else []
+        except ValueError as e:
+            self.preview.setText(str(e))
+            self.preview.setStyleSheet('color:#A8480A;')
+            self.ok_btn.setEnabled(False)
+            return
+        new = [a for a in addrs if self.s.profile.index(a) < 0]
+        self.preview.setText('%d new register%s%s' % (len(new), '' if len(new) == 1 else 's',
+                             ' · %d already exist' % (len(addrs) - len(new)) if len(addrs) > len(new) else ''))
+        self.preview.setStyleSheet('color:#166534;' if new else 'color:#A8480A;')
+        self.ok_btn.setEnabled(bool(new))
+
+    def _add(self):
+        err = self.s.add_registers(self.addrs.text(), max(1, self.width.value()), self.ro.isChecked())
+        if err:
+            self.preview.setText(err)
+            self.preview.setStyleSheet('color:#A8480A;')
+            return
+        self.accept()
+
+
+def link_label(link_id):
+    if link_id == 'ni':
+        return 'NI USB-8452'
+    if link_id == 'sim':
+        return 'Simulator'
+    return 'Pico ' + link_id[5:] if link_id.startswith('pico:') else link_id
+
+
+def link_from_label(text):
+    """'NI USB-8452' / 'ni' -> 'ni'; 'Pico #3', 'pico:#3', '#3' -> 'pico:#3'."""
+    t = text.strip()
+    low = t.lower()
+    if low in ('ni', 'ni usb-8452'):
+        return 'ni'
+    if low in ('sim', 'simulator'):
+        return 'sim'
+    if low.startswith('pico:'):
+        t = t[5:]
+    elif low.startswith('pico'):
+        t = t[4:]
+    return 'pico:' + t.strip() if t.strip() else ''
+
+
+class ProfileDialog(QtWidgets.QDialog):
+    """Profile name, protocol and chips: label, link (the old Term column), SS and CAddr."""
+    def __init__(self, session, links, parent=None):
+        super().__init__(parent)
+        self.s, self.links = session, links
+        p = session.profile
+        self.setWindowTitle('Profile and chips')
+        self.setMinimumWidth(560)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setSpacing(8)
+        self.name = QtWidgets.QLineEdit(p.name)
+        self.protocol = Combo()
+        self.protocol.addItems(['Classic', 'Chip address (CA)'])
+        self.protocol.setCurrentIndex(1 if p.protocol == m.CA else 0)
+        self.protocol.currentIndexChanged.connect(self._protocol_changed)
+        lay.addWidget(hbox(label('Name'), self.name, 12, label('Protocol'), self.protocol))
+        lay.addWidget(label('Changing the protocol forgets the values read so far: the same address is then '
+                            'another register.', 'Muted', wrap=True))
+        lay.addWidget(label('Chips · each one hangs on a link (NI, or a Pico by its name) with a chip select',
+                            'Muted', wrap=True))
+        self.grid = QtWidgets.QGridLayout()
+        self.grid.setHorizontalSpacing(8)
+        for c, text in enumerate(('Label', 'Link', 'SS', 'CAddr')):
+            self.grid.addWidget(label(text, 'Muted'), 0, c)
+        lay.addLayout(self.grid)
+        self.rows = []
+        for k, chip in enumerate(p.chips):
+            self._add_row(chip.label, chip.link, chip.ss, chip.caddr, k)
+        lay.addWidget(hbox(button('+ Chip', self._new_chip), None))
+        self.message = label('', wrap=True)
+        self.message.setStyleSheet('color:#A8480A;')
+        lay.addWidget(self.message)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+        self._protocol_changed()
+
+    def _add_row(self, text, link, ss, caddr, old):
+        r = len(self.rows) + 1
+        lab = QtWidgets.QLineEdit(text)
+        combo = Combo()
+        combo.setEditable(True)
+        ids = ['ni'] + [x.id for x in self.links.all() if x.kind == 'pico']
+        if link not in ids:
+            ids.append(link)
+        combo.addItems([link_label(x) for x in ids])
+        combo.setCurrentText(link_label(link))
+        combo.setToolTip('NI USB-8452, or a Pico by its name such as Pico #1')
+        ss_box = QtWidgets.QLineEdit(str(ss))
+        ss_box.setFixedWidth(46)
+        ca_box = QtWidgets.QLineEdit('' if caddr is None else str(caddr))
+        ca_box.setFixedWidth(46)
+        drop = button('×', flat=True, tip='Remove this chip')
+        drop.setFixedWidth(26)
+        row = {'label': lab, 'link': combo, 'ss': ss_box, 'caddr': ca_box, 'drop': drop, 'old': old}
+        drop.clicked.connect(lambda: self._drop(row))
+        for c, w in enumerate((lab, combo, ss_box, ca_box, drop)):
+            self.grid.addWidget(w, r, c)
+        self.grid.setColumnStretch(0, 1)
+        self.grid.setColumnStretch(1, 1)
+        self.rows.append(row)
+        self._protocol_changed()
+
+    def _new_chip(self):
+        used = {r['label'].text() for r in self.rows}
+        n = 0
+        while 'SS%d' % n in used:
+            n += 1
+        link = self.rows[-1]['link'].currentText() if self.rows else 'NI USB-8452'
+        self._add_row('SS%d' % n, link_from_label(link) or 'ni', n, None, None)
+
+    def _drop(self, row):
+        if len(self.rows) == 1:
+            self.message.setText('A profile needs at least one chip.')
+            return
+        for key in ('label', 'link', 'ss', 'caddr', 'drop'):
+            row[key].hide()
+            row[key].deleteLater()
+        self.rows.remove(row)
+
+    def _protocol_changed(self, *_):
+        ca = self.protocol.currentIndex() == 1
+        for row in self.rows:
+            row['caddr'].setEnabled(ca)
+
+    def _save(self):
+        ca = self.protocol.currentIndex() == 1
+        chips = []
+        try:
+            for row in self.rows:
+                link = link_from_label(row['link'].currentText())
+                if not link:
+                    raise ValueError('Choose a link for %s.' % (row['label'].text() or 'every chip'))
+                ss = _number(row['ss'].text())
+                caddr = _number(row['caddr'].text()) if ca else None
+                chips.append((row['label'].text(), link, 0 if ss is None else ss, caddr))
+        except ValueError as e:
+            self.message.setText(str(e) if str(e).startswith('Choose') else 'SS and CAddr are whole numbers.')
+            return
+        err = self.s.set_profile_info(self.name.text(), m.CA if ca else m.CLASSIC, chips,
+                                      [row['old'] for row in self.rows])
+        if err:
+            self.message.setText(err)
+            return
+        self.accept()
+
+
 # ---------------------------------------------------------------- links
 
 def _hz(hz):

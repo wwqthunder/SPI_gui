@@ -382,9 +382,10 @@ sys.stdin.read()
             self.assertEqual(self.server.tcp.getsockname()[1], tcp_port)
             self.assertEqual(self.server.udp.getsockname()[1], self.udp_port)
             sock = self.connect()
-            self.server.poll_once(0)
+            # Poll until ready: one pass can miss a connection not yet in the backlog.
+            until(lambda: self.server.poll_once(0) or self.server.clients)
             sock.sendall(wire.frame(wire.HELLO, 1, wire.clock_payload(1000000)))
-            self.server.poll_once(0)
+            until(lambda: self.server.poll_once(0) or select.select([sock], [], [], 0)[0])
             self.assertEqual(self.reply(sock)[0], wire.HELLO | wire.REPLY)
             self.server.close()  # actively close an established connection plus both listeners
             self.assertEqual(sock.recv(1), b'')

@@ -222,7 +222,7 @@ class GuiSmoke(unittest.TestCase):
             win.toggle_link(ni)
         pump()
         self.assertEqual([a.text() for a in win.menuBar().actions()],
-                         ['&File', '&Connection', '&Registers', '&View'])
+                         ['&File', '&Connection', '&Registers', '&View', '&Help'])
         i13 = s.profile.index(13)
         s.select_reg(i13)
         pump()

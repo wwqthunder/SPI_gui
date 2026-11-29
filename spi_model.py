@@ -635,6 +635,7 @@ class Session:
         self.auto = False
         self.pick = None            # {'seq': [(addr, bit) or None], 'name': str, 'edit': index or None}
         self.snapshots = []         # [{'name': str, 'values': {...}}]
+        self.dirty = False          # the layout was edited since the profile was loaded or saved
         self.status = ''
         self._subs = []
         self.cancel_event = None
@@ -688,6 +689,7 @@ class Session:
         self.chip = 0
         self.pick = None
         self.snapshots = []
+        self.dirty = False
         for chip in profile.chips:
             self.links.ensure(chip.link)
         self._apply_prepared(prepared)
@@ -898,7 +900,9 @@ class Session:
             self.emit('values')
 
     def rename(self, i, name):
-        self.reg(i).name = name.strip()
+        if self.reg(i).name != name.strip():
+            self.reg(i).name = name.strip()
+            self.dirty = True
         self.emit('names')
 
     def set_width(self, i, w):
@@ -910,6 +914,7 @@ class Session:
         if any(a == reg.addr and b >= w for watch in self.profile.watches for a, b in watch.bits):
             return self.say('Edit watches using the high bits before reducing this width.')
         reg.width = w
+        self.dirty = True
         for rows in (self.val, self.chipv):
             for row in rows:
                 if row[i] is not None:
@@ -1063,6 +1068,247 @@ class Session:
         self.profile.groups.pop(gi)
         self.sel = ('reg', 0)
         self.emit('groups', 'select')
+
+    # -- layout editing (the GUI's Edit layout mode)
+    def _fail(self, message):
+        self.say(message)
+        return message
+
+    def _relayout(self, p, select=None, addr_map=None, chip_map=None, status=''):
+        """Make the edited copy p the profile, keeping values by chip and register address.
+
+        addr_map {new address: old address} follows registers that moved.  chip_map gives the
+        old index of each new chip (None: a new chip); by default chips match by label.  A
+        changed protocol drops every value: the same address is then another register.
+        Returns an error message, with nothing changed, or None.
+        """
+        p.registers.sort(key=lambda r: r.addr)
+        for r in p.registers:
+            r.fields.sort(key=lambda f: f.lo)
+        picked = [w for w in p.watches if w.src != 'names']
+        auto, p.skipped = detect_watches(p.registers)          # field names may have changed
+        p.watches = [w for w in auto if w.name not in p.hidden_watches] + picked
+        p.reindex()
+        try:
+            validate_profile(p)
+        except ValueError as e:
+            return self._fail(str(e))
+        old, addr_map = self.profile, addr_map or {}
+        if chip_map is None:
+            labels = [c.label for c in old.chips]
+            chip_map = [labels.index(c.label) if c.label in labels else None for c in p.chips]
+        n, c = len(p.registers), len(p.chips)
+        val, chipv, touched = [[None] * n for _ in range(c)], [[None] * n for _ in range(c)], [[0] * n for _ in range(c)]
+        for k, ko in enumerate(chip_map):
+            if ko is None or p.protocol != old.protocol:
+                continue
+            for i, reg in enumerate(p.registers):
+                io = old.index(addr_map.get(reg.addr, reg.addr))
+                if io < 0:
+                    continue
+                v, cv = self.val[ko][io], self.chipv[ko][io]
+                val[k][i] = None if v is None else v & reg.full
+                chipv[k][i] = None if cv is None else cv & reg.full
+                touched[k][i] = 0 if reg.ro else self.touched[ko][io] & reg.full
+        if select is None and self.sel[0] == 'reg' and self.sel[1] < len(old.registers):
+            select = old.registers[self.sel[1]].addr
+        self.profile = p
+        self.val, self.chipv, self.touched = val, chipv, touched
+        for chip in p.chips:
+            self.links.ensure(chip.link)
+        self.chip = chip_map.index(self.chip) if self.chip in chip_map else 0
+        self.pick = None
+        self.sel = ('reg', max(0, p.index(select) if select is not None else 0))
+        self.dirty = True
+        self.emit('profile')
+        if status:
+            self.say(status)
+        return None
+
+    def _free_addr(self, p, start):
+        top = 511 if p.protocol == CA else 255
+        used = {r.addr for r in p.registers}
+        for a in list(range(max(0, start), top + 1)) + list(range(0, max(0, start))):
+            if a not in used:
+                return a
+        return None
+
+    def add_register(self, after=None):
+        """A new register at the next free address after register `after` (default: the
+        last one), as wide as that one."""
+        p = copy.deepcopy(self.profile)
+        base = p.registers[after] if after is not None and 0 <= after < len(p.registers) else p.registers[-1]
+        a = self._free_addr(p, base.addr + 1)
+        if a is None:
+            return self._fail('Every address is in use.')
+        p.registers.append(Register(a, base.width))
+        return self._relayout(p, select=a, status='Added A%d · %d bits' % (a, base.width))
+
+    def add_registers(self, text, width, ro=False):
+        try:
+            addrs = parse_register_range(text)
+        except ValueError as e:
+            return self._fail(str(e))
+        p = copy.deepcopy(self.profile)
+        new = [a for a in addrs if p.index(a) < 0]
+        if not new:
+            return self._fail('Those registers already exist.')
+        p.registers += [Register(a, int(width), ro=bool(ro)) for a in new]
+        skipped = len(addrs) - len(new)
+        return self._relayout(p, select=new[0], status='Added %d register%s%s' % (
+            len(new), '' if len(new) == 1 else 's', ' · %d already existed' % skipped if skipped else ''))
+
+    def layout_refs(self, indices):
+        """Picked watches and groups that use these registers: deleting them removes the
+        watches and drops the registers from the groups."""
+        gone = {self.reg(i).addr for i in indices}
+        watches = [w.name for w in self.profile.watches if w.src != 'names' and any(a in gone for a, _b in w.bits)]
+        groups = [g.name for g in self.profile.groups if any(a in gone for a in g.addresses)]
+        return watches, groups
+
+    def delete_registers(self, indices):
+        p = copy.deepcopy(self.profile)
+        gone = {p.registers[i].addr for i in indices}
+        if len(gone) >= len(p.registers):
+            return self._fail('A profile needs at least one register.')
+        after = [r.addr for r in p.registers[max(indices) + 1:] if r.addr not in gone]
+        before = [r.addr for r in p.registers[:min(indices)] if r.addr not in gone]
+        p.registers = [r for r in p.registers if r.addr not in gone]
+        p.watches = [w for w in p.watches if w.src == 'names' or not any(a in gone for a, _b in w.bits)]
+        for g in p.groups:
+            g.addresses = [a for a in g.addresses if a not in gone]
+        p.groups = [g for g in p.groups if g.addresses]
+        return self._relayout(p, select=after[0] if after else before[-1], status='Deleted %s' % ', '.join(
+            'A%d' % a for a in sorted(gone)))
+
+    def set_register(self, i, addr=None, width=None, name=None, ro=None):
+        p = copy.deepcopy(self.profile)
+        reg = p.registers[i]
+        old_addr, addr_map = reg.addr, {}
+        if addr is not None and addr != reg.addr:
+            if p.index(addr) >= 0:
+                return self._fail('A%d already exists.' % addr)
+            reg.addr = int(addr)
+            addr_map[reg.addr] = old_addr
+            for w in p.watches:
+                w.bits = [(reg.addr if a == old_addr else a, b) for a, b in w.bits]
+            for g in p.groups:
+                g.addresses = [reg.addr if a == old_addr else a for a in g.addresses]
+        if width is not None and width != reg.width:
+            over = [f.name for f in reg.fields if f.hi >= width]
+            if over:
+                return self._fail('Field %s uses bits above %d · change the fields first.' % (over[0], width - 1))
+            if any(a == reg.addr and b >= width for w in p.watches if w.src != 'names' for a, b in w.bits):
+                return self._fail('A watch uses bits above %d · edit the watch first.' % (width - 1))
+            reg.width = int(width)
+        if name is not None:
+            reg.name = name.strip()
+        if ro is not None:
+            reg.ro = bool(ro)
+        return self._relayout(p, select=reg.addr, addr_map=addr_map)
+
+    def set_fields(self, i, fields):
+        """fields: [(name, lo, width, vmin, vmax)]; vmax None: not a voltage."""
+        p = copy.deepcopy(self.profile)
+        reg = p.registers[i]
+        new = []
+        for name, lo, width, vmin, vmax in fields:
+            if not str(name).strip():
+                return self._fail('Every field needs a name.')
+            new.append(Field(str(name).strip(), int(lo), int(width), float(vmin or 0.0),
+                             None if vmax is None else float(vmax)))
+        reg.fields = new
+        return self._relayout(p, select=reg.addr)
+
+    def set_profile_info(self, name, protocol, chips, chip_map):
+        """chips: [(label, link, ss, caddr)]; chip_map: old index of each, None for new ones."""
+        p = copy.deepcopy(self.profile)
+        if not name.strip():
+            return self._fail('The profile needs a name.')
+        p.name, p.protocol = name.strip(), protocol
+        p.chips = [Chip(str(label).strip(), link, int(ss), int(caddr) if protocol == CA and caddr is not None else None)
+                   for label, link, ss, caddr in chips]
+        return self._relayout(p, chip_map=chip_map, status='Profile %s · %d chip%s · %s' % (
+            p.name, len(p.chips), '' if len(p.chips) == 1 else 's', 'chip address' if protocol == CA else 'classic'))
+
+    # -- find, copy and paste
+    def find(self, text):
+        """[('reg', i) or ('watch', wi)] for an address (A12, 12) or part of a name."""
+        t = text.strip()
+        if not t:
+            return []
+        if t.startswith('Watch: '):
+            t = t[7:]
+        hits = []
+        m = re.match(r'[Aa]?(\d+)(\s|$)', t)
+        if m and self.profile.index(int(m.group(1))) >= 0:
+            hits.append(('reg', self.profile.index(int(m.group(1)))))
+            if t[m.end():].strip().startswith('·'):
+                return hits                     # a completer entry: "A12 · name"
+        low = t.lower()
+        for i, r in enumerate(self.profile.registers):
+            names = [r.title(), r.name] + [f.name for f in r.fields]
+            if ('reg', i) not in hits and any(low in n.lower() for n in names if n):
+                hits.append(('reg', i))
+        hits += [('watch', wi) for wi, w in enumerate(self.profile.watches) if low in w.name.lower()]
+        return hits
+
+    def find_entries(self):
+        regs = ['A%d · %s' % (r.addr, r.title() or '%d bits' % r.width) for r in self.profile.registers]
+        return regs + ['Watch: %s' % w.name for w in self.profile.watches]
+
+    def copy_text(self):
+        """Values of the selection for the clipboard, one per line ('' if none is known)."""
+        k, (kind, n) = self.chip, self.sel
+        if kind == 'watch' and n < len(self.profile.watches):
+            w = self.profile.watches[n]
+            return w.fmt(self.watch_raw(w)) if self.watch_shown(w) else ''
+        if kind == 'group' and n < len(self.profile.groups):
+            idx = [self.profile.index(a) for a in self.profile.groups[n].addresses]
+        else:
+            idx = [n] if kind == 'reg' else []
+        vals = [self.val[k][i] for i in idx]
+        return '' if all(v is None for v in vals) else '\n'.join('' if v is None else str(v) for v in vals)
+
+    def paste_values(self, text):
+        """One value per line into the selection: the selected register and the ones after
+        it, or a group's registers in order.  Read-only registers are skipped and blank lines
+        leave a register unchanged.  Nothing changes if any value is invalid."""
+        lines = [t.strip() for row in text.rstrip('\r\n').replace('\r\n', '\n').split('\n')
+                 for t in row.split('\t')]      # rows from Excel arrive tab separated
+        kind, n = self.sel
+        if kind == 'watch':
+            if len(lines) != 1:
+                return self._fail('A watch takes one value.')
+            return self.type_watch(n, lines[0])
+        if kind == 'group':
+            targets = [self.profile.index(a) for a in self.profile.groups[n].addresses]
+        else:
+            targets = list(range(n, len(self.profile.registers)))
+        targets = [i for i in targets if not self.reg(i).ro]
+        if len(lines) > len(targets):
+            return self._fail('%d values, but only %d writable registers from here.' % (len(lines), len(targets)))
+        parsed = []
+        for line, i in zip(lines, targets):
+            v, err = parse_value(line, self.reg(i).full)
+            if err:
+                return self._fail('A%d: %s' % (self.reg(i).addr, err))
+            if v is not None:
+                parsed.append((i, v))
+        k, auto = self.chip, self.auto
+        try:
+            self.auto = False
+            for i, v in parsed:
+                self._edit(k, i, v, self.reg(i).full)
+            sent = 0
+            if auto and self.online(k):
+                sent = sum(1 for i, _v in parsed if self.pending(k, i) and self.write_reg(k, i))
+            self.say('Pasted %d value%s%s' % (len(parsed), '' if len(parsed) == 1 else 's',
+                                              ' · %d written' % sent if sent else ''), True)
+        finally:
+            self.auto = auto
+            self.emit('values')
+        return None
 
     def read_group(self, gi, all_chips=False):
         self._group_io(gi, all_chips, write=False)
