@@ -1,0 +1,26 @@
+# SPI register list: tanaka TO chip (TOP_SARNSADC_V3 / V3_2), SPI_30SW -> TOP_EFCIFF_V3 (EF-CIFF NS-SAR ADC)
+#   address  width  [ro]  names, most significant bit first   (every register starts at 0)
+# mapping from the layout extraction (11-30); addresses 6-30 drive nothing on this chip
+# TT codes: D_CAL 3, SGAP 4, TMR 2, XT 3, FIRE 4, DAC 3 -> registers 1-5 = 12, 22, 20, 6, 14
+#
+# protocol ca            # classic protocol (SPI_30SW)
+
+# D_CAL bits are wired in reverse: bit0 = D_CAL<3> ... bit3 = D_CAL<0>; SCK unused (keep 0)
+1    5   SCK D_CAL<0> D_CAL<1> D_CAL<2> D_CAL<3>
+
+# mode bits; RST=1 is 22, write 6 after the other registers to release reset
+# SAMP_SEL must stay 0 (SAMP_EXT is not connected on this chip)
+2    5   RST SAMP_SEL EOCMP_EN TMR_EN SER_SEL
+
+# TMR_TRIM spans registers 3 and 4
+3    5   TMR_TRIM<1:0> SGAP_TRIM<2:0>
+
+# FIRE_TRIM spans registers 4 and 5
+4    5   FIRE_TRIM<0> XT_TRIM<2:0> TMR_TRIM<2>
+
+5    5   DAC_TRIM<2:0> FIRE_TRIM<2:1>
+
+# slow-corner codes (DAC 2, FIRE 2, XT 1, SGAP 3): register 3 = 19, 4 = 2, 5 = 9
+
+# not connected on this chip: free for SPI write/read-back link tests
+6-30 5
