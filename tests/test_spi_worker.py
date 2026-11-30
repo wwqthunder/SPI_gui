@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PyQt5 import QtCore, QtTest, QtWidgets
+from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
 import SpiControl
 import spi_model as m
 from spi_links import LinkError
@@ -36,6 +36,16 @@ def until(condition, seconds=5):
             raise AssertionError('Timed out waiting for worker/GUI state')
         QtTest.QTest.qWait(1)
     APP.processEvents()
+
+
+def tree_items(win):
+    """(kind, text) of every row of the groups-and-presets tree, in order."""
+    out = []
+    it = QtWidgets.QTreeWidgetItemIterator(win.rail.tree)
+    while it.value() is not None:
+        out.append((it.value().data(0, QtCore.Qt.UserRole)[0], it.value().text(0)))
+        it += 1
+    return out
 
 
 class WorkerGui(unittest.TestCase):
@@ -66,6 +76,7 @@ class WorkerGui(unittest.TestCase):
         until(lambda: not self.win.runner.busy)
 
     def tearDown(self):
+        self.win.s.dirty = False            # no real "save the layout?" box (offscreen Qt cannot show one)
         self.win.close()
         until(lambda: self.win._closed)
         self.assertFalse(self.win.runner.thread.isRunning())
@@ -207,13 +218,13 @@ class WorkerGui(unittest.TestCase):
         win, s = self.win, self.win.s
         win.resize(1280, 720)
         before = [list(row) for row in s.val]
-        exits = [win.rail.pick_btn, win.pick_panel.close_btn, win.pick_panel.cancel_btn, None]
+        exits = [win.pick_btn, win.pick_panel.close_btn, win.pick_panel.cancel_btn, None]
         for exit_button in exits:
             win.set_view(1)
-            QtTest.QTest.mouseClick(win.rail.pick_btn, QtCore.Qt.LeftButton)
+            QtTest.QTest.mouseClick(win.pick_btn, QtCore.Qt.LeftButton)
             self.assertEqual(win.stack.currentIndex(), 0)
             self.assertIsNotNone(s.pick)
-            self.assertTrue(win.rail.pick_btn.isChecked())
+            self.assertTrue(win.pick_btn.isChecked())
             self.assertFalse(win.insp_stack.isVisible())
             for a in range(1, 5):
                 for b in range(5):
@@ -234,7 +245,7 @@ class WorkerGui(unittest.TestCase):
                 QtTest.QTest.mouseClick(exit_button, QtCore.Qt.LeftButton)
             APP.processEvents()
             self.assertIsNone(s.pick)
-            self.assertFalse(win.rail.pick_btn.isChecked())
+            self.assertFalse(win.pick_btn.isChecked())
             self.assertTrue(win.insp_stack.isVisible())
             self.assertFalse(win.exit_pick_action.isEnabled())
         self.assertEqual(s.val, before)
@@ -266,8 +277,9 @@ class WorkerGui(unittest.TestCase):
         dialog.range_edit.setText('A2-A4')
         dialog.save_btn.click()
         self.assertEqual(s.profile.groups, [m.RegisterGroup('PLL', [2, 3, 4])])
-        self.assertEqual(self.win.rail.groups.count(), 1)
-        self.assertIs(self.win.insp_stack.currentWidget(), self.win.group_insp)
+        self.assertEqual([k for k, _t in tree_items(self.win)], ['all', 'group'])
+        self.assertEqual(self.win.rail.page(), 'groups')
+        self.assertTrue(self.win.group_insp.isVisible())
         self.assertTrue(self.win.read_group_action.isEnabled())
         dialog.deleteLater()
 
@@ -467,8 +479,164 @@ class WorkerGui(unittest.TestCase):
         self.assertEqual(s.val[0][:2], [3, 4])
         self.assertTrue(s.pending(0, 1))
 
+    @staticmethod
+    def find(menu, text):
+        for a in menu.actions():
+            if a.text() == text:
+                return a
+            if a.menu() is not None:
+                hit = WorkerGui.find(a.menu(), text)
+                if hit is not None:
+                    return hit
+        return None
+
+    def test_right_click_menus(self):
+        win, s, find = self.win, self.win.s, self.find
+        win.run(s.read_all)
+        self.idle()
+        menu = win.register_menu(1)
+        self.addCleanup(menu.deleteLater)
+        self.assertEqual(s.sel, ('reg', 1))
+        for text in ('Read', 'Write', 'Copy value', 'Paste values', 'Fill down…', 'Background colour',
+                     'Insert register after', 'Delete register…', 'Edit layout', 'Profile and chips…'):
+            self.assertIsNotNone(find(menu, text), text)
+        colours = find(menu, 'Background colour').menu()
+        default = colours.actions()[0]
+        self.assertEqual((default.text(), default.isEnabled(), default.isChecked()), ('Default', True, True))
+        s.set_value(1, 1)                                   # unsent: the colour still fills the tile
+        find(colours, 'Blue').trigger()
+        self.assertEqual(s.profile.registers[1].color, '#BCD3F2')
+        self.assertIn('•', win.prof_label.text())
+        with patch.object(QtWidgets.QColorDialog, 'getColor', return_value=QtGui.QColor('#203040')):
+            find(colours, 'Custom…').trigger()               # dark: the tile text turns light
+        self.assertEqual(s.profile.registers[1].color, '#203040')
+        win.tiles.repaint()
+        win.bitsmap.repaint()
+        find(colours, 'Default').trigger()
+        self.assertEqual(s.profile.registers[1].color, '')
+        with patch.object(QtWidgets.QInputDialog, 'getText', return_value=('A4', True)):
+            find(menu, 'Fill down…').trigger()
+        self.assertEqual(s.val[0][2:], [s.val[0][1]] * 2)
+        empty = win.register_menu(-1)
+        self.addCleanup(empty.deleteLater)
+        self.assertIsNotNone(find(empty, 'Add register'))
+        s.save_group('g', 'A1-A2')
+        group = win.group_menu(0)
+        self.addCleanup(group.deleteLater)
+        self.assertIsNotNone(find(group, 'Read selected group'))
+        find(group, 'Select its registers').trigger()
+        self.assertEqual((s.sel, s.multi), (('regs', 0), [0, 1]))
+        win.set_view(2)                                             # a watch is a tile of the Variables view
+        watch = win.var_menu(next(j for j, w in enumerate(win.vargrid.vars) if w.name == 'bits'))
+        self.addCleanup(watch.deleteLater)
+        for text in ('Edit bits', 'Rename…', 'Reverse bit order', 'Delete variable…'):
+            self.assertIsNotNone(find(watch, text), text)
+        win.set_view(0)
+        # a real right-click on a tile asks for the menu of that register
+        with patch.object(win, 'show_menu') as shown:
+            pos = win.tiles.geo[3]['rect'].center()
+            QtWidgets.QApplication.sendEvent(win.tiles, QtGui.QContextMenuEvent(
+                QtGui.QContextMenuEvent.Mouse, pos, win.tiles.mapToGlobal(pos)))
+        self.assertTrue(shown.call_args[0][0].actions()[0].text().startswith('A4'))
+        shown.call_args[0][0].deleteLater()
+
+    def test_box_selection_and_changing_several_registers(self):
+        win, s, find, tiles = self.win, self.win.s, self.find, self.win.tiles
+        win.run(s.read_all)
+        self.idle()
+        c = [g['rect'].center() for g in tiles.geo]
+        ctrl, left = QtCore.Qt.ControlModifier, QtCore.Qt.LeftButton
+        QtTest.QTest.mousePress(tiles, left, ctrl, c[0])            # Ctrl+drag draws a box over tiles
+        QtWidgets.QApplication.sendEvent(tiles, QtGui.QMouseEvent(
+            QtCore.QEvent.MouseMove, QtCore.QPointF(c[2]), QtCore.Qt.NoButton, left, ctrl))
+        self.assertTrue(tiles.band.isVisible())
+        QtTest.QTest.mouseRelease(tiles, left, ctrl, c[2])
+        self.assertEqual(s.sel[0], 'regs')
+        self.assertTrue({0, 2} <= set(s.multi))
+        s.select_reg(0)
+        QtTest.QTest.mouseClick(tiles, left, ctrl, c[2])            # Ctrl+click adds one
+        self.assertEqual(s.multi, [0, 2])
+        QtTest.QTest.mouseClick(tiles, left, QtCore.Qt.ShiftModifier, c[3])     # Shift+click: a run from A3
+        self.assertEqual(s.multi, [2, 3])
+        self.assertTrue(win.sel_bar.isVisible())
+        before = list(s.val[0])
+        win.sel_bar.value.setText('7')
+        win.sel_bar._set_all()
+        self.assertEqual(s.val[0], before[:2] + [7, 7])             # values only, no bit flipped elsewhere
+        menu = win.register_menu(2)
+        self.addCleanup(menu.deleteLater)
+        for text in ('Read selected', 'Write selected', 'Set all to…', 'Create group', 'Background colour',
+                     'Width…', 'Read-only'):
+            self.assertIsNotNone(find(menu, text), text)
+        find(find(menu, 'Background colour').menu(), 'Green').trigger()
+        self.assertEqual([r.color for r in s.profile.registers], ['', '', '#BFE3B4', '#BFE3B4'])
+        find(menu, 'Read-only').trigger()
+        self.assertEqual([r.ro for r in s.profile.registers], [False, False, True, True])
+        self.assertEqual(s.multi, [2, 3])
+        find(menu, 'Create group').trigger()                        # right away, named after the range
+        self.assertEqual((s.profile.groups[-1].name, s.profile.groups[-1].addresses), ('A3-A4', [3, 4]))
+        self.assertEqual(s.sel, ('group', len(s.profile.groups) - 1))
+        win.group_insp.name.setText('bias')                         # renamed in the group inspector
+        win.group_insp.name.editingFinished.emit()
+        self.assertEqual(s.profile.groups[-1].name, 'bias')
+        self.assertEqual(tree_items(win)[-1][1].split()[0], 'bias')
+        s.select_regs([0, 1])
+        win.sel_bar.group_name.setText('pll')                       # or with a name, from the bar
+        win.sel_bar._create_group()
+        self.assertEqual((s.profile.groups[-1].name, s.profile.groups[-1].addresses), ('pll', [1, 2]))
+        s.select_regs([0, 1])
+        win.new_group()                                             # Ctrl+G on a selection
+        self.assertEqual(s.profile.groups[-1].name, 'A1-A2')
+        tiles.setFocus()
+        QtTest.QTest.keyClick(tiles, QtCore.Qt.Key_A, ctrl)           # Ctrl+A: everything
+        self.assertEqual(s.multi, [0, 1, 2, 3])
+        QtTest.QTest.keyClick(tiles, QtCore.Qt.Key_Escape)            # Esc keeps only the first
+        self.assertEqual((s.sel, s.multi), (('reg', 0), []))
+        s.dirty = False
+
+    def test_no_closing_while_an_update_is_installed(self):
+        win = self.win
+        win._installing = True
+        with patch.object(QtWidgets.QMessageBox, 'information') as told:
+            win.close()
+        told.assert_called_once()
+        self.assertFalse(win._closing)
+        self.assertTrue(win.isVisible())
+        with patch.object(QtWidgets.QMessageBox, 'information'):
+            win._update_finished(True)                              # done: closing works again
+        self.assertFalse(win._installing)
+        win._closing = True                                         # an answer after closing is dropped
+        with patch.object(QtWidgets.QMessageBox, 'question') as asked:
+            win._update_checked(True, False)
+        asked.assert_not_called()
+        win._closing = False
+
+    def test_unsent_colour_is_a_setting(self):
+        win, s = self.win, self.win.s
+        s.set_value(0, 3)
+        win.set_unsent_color('#D9F2D6')
+        self.assertEqual(win.tiles.unsent_soft, '#D9F2D6')
+        self.assertNotEqual(win.tiles.unsent, SpiControl.ORANGE_SOFT)
+        self.assertIn(win.tiles.unsent, win.legend.text())
+        self.assertEqual(win.settings.value('unsent_color'), '#D9F2D6')
+        win.tiles.repaint()
+        win._fill_unsent_menu()
+        checked = [a.text() for a in win.unsent_menu.actions() if a.isChecked()]
+        self.assertEqual(checked, ['Green'])
+        win.set_unsent_color(SpiControl.ORANGE_SOFT)
+        self.assertEqual(win.tiles.unsent, '#C8671F')                 # the default keeps its orange
+
     def test_check_for_updates_runs_off_the_gui_thread(self):
         import updater
+        with patch.object(updater, 'check_update') as check, \
+                patch.object(QtWidgets.QMessageBox, 'information') as info:
+            self.win.check_updates(silent=True)                     # a uv / pip install: nothing at start-up
+            self.win.check_updates(silent=False)
+        self.assertFalse(check.called)
+        self.assertIn('uv tool upgrade spicontrol', info.call_args[0][2])
+        bundle = patch.object(updater, 'in_bundle', return_value=True)
+        bundle.start()
+        self.addCleanup(bundle.stop)
         with patch.object(updater, 'check_update', return_value=False), \
                 patch.object(QtWidgets.QMessageBox, 'information') as info:
             self.win.check_updates(silent=False)
@@ -531,6 +699,314 @@ class WorkerGui(unittest.TestCase):
         self.idle()
         self.assertEqual(s.unconfirmed_mask(0, 0), 0)
 
+    def test_variable_view_splits_joins_and_edits(self):
+        win, s, find = self.win, self.win.s, self.find
+        s.load(m.profile_from_dict({
+            'name': 'vars', 'chips': [{'label': 'SS0'}],
+            'registers': [{'addr': 1, 'width': 8, 'fields': [{'name': 'KP<3:0>', 'lo': 0, 'width': 4},
+                                                              {'name': 'EN', 'lo': 4}]},
+                          {'addr': 2, 'width': 5, 'fields': [{'name': 'FCW<4:0>', 'lo': 0, 'width': 5}]},
+                          {'addr': 3, 'width': 5, 'fields': [{'name': 'FCW<9:5>', 'lo': 0, 'width': 5}]},
+                          {'addr': 4, 'width': 5}]}))
+        win.set_view(2)
+        grid = win.vargrid
+        self.assertEqual([w.name for w in grid.vars], ['EN', 'KP<3:0>', 'FCW', 'A4'])
+        self.assertTrue(win.vars_btn.isChecked())
+        win.run(s.read_all)
+        self.idle()
+        left, ctrl = QtCore.Qt.LeftButton, QtCore.Qt.ControlModifier
+        en = grid.geo[0]['bits'][0][1].center()
+        before = s.val[0][0]
+        QtTest.QTest.mouseClick(grid, left, QtCore.Qt.NoModifier, en)          # a bit of a split field
+        self.assertEqual(s.val[0][0], before ^ 0b10000)
+        self.assertEqual(s.sel, ('var', 0))
+        self.assertIs(win.insp_stack.currentWidget(), win.watch_insp)
+        self.assertEqual(win.watch_insp.eyebrow.text(), 'FIELD · 1-BIT')
+        QtTest.QTest.mouseClick(grid, left, QtCore.Qt.NoModifier, grid.geo[2]['value'].center())
+        self.assertTrue(grid.editor.isVisible())                                # the joined bus, typed at once
+        grid.editor.setText('1000')
+        QtTest.QTest.keyClick(grid.editor, QtCore.Qt.Key_Return)
+        self.assertEqual((s.val[0][1], s.val[0][2]), (1000 & 31, 1000 >> 5))
+        self.assertEqual(s.sel[0], 'watch')
+        QtTest.QTest.mouseClick(grid, left, ctrl, grid.geo[0]['rect'].center())
+        QtTest.QTest.mouseClick(grid, left, ctrl, grid.geo[3]['rect'].center())
+        self.assertEqual(s.sel, ('vars', 0))
+        self.assertEqual([w.name for w in s.multi_vars], ['FCW', 'EN', 'A4'])        # in click order
+        self.assertTrue(win.sel_bar.isVisible())
+        self.assertTrue(win.sel_bar.eyebrow.text().startswith('3 VARIABLES · FCW, EN, A4'))
+        self.assertTrue(win.sel_bar.join_btn.isVisible())
+        menu = win.var_menu(0)
+        self.addCleanup(menu.deleteLater)
+        for text in ('Read selected', 'All bits 1', 'Create group'):
+            self.assertIsNotNone(find(menu, text), text)
+        s.select_vars([grid.vars[0], grid.vars[3]])
+        find(win.var_menu(0), 'All bits 1').trigger()
+        self.assertEqual((s.val[0][0] >> 4 & 1, s.val[0][3]), (1, 31))
+        win.new_group()                                                         # Ctrl+G: a group of bits
+        g = s.profile.groups[-1]
+        self.assertEqual((g.addresses, g.masks), ([1, 4], {1: 0b10000}))
+        self.assertIn('some bits', tree_items(win)[-1][1])
+        win.set_editing(True)                                                   # layout editing: register view
+        self.assertEqual(win.stack.currentIndex(), 0)
+        win.set_view(2)
+        self.assertFalse(win.editing)
+        grid.setFocus()
+        s.select_var(grid.vars[1])
+        s.set_step(grid.vars[1], 3, False)
+        start = s.watch_raw(grid.vars[1])
+        QtTest.QTest.keyClick(grid, QtCore.Qt.Key_Plus)                          # + steps the variable
+        self.assertEqual(s.watch_raw(grid.vars[1]), min(15, start + 3))
+
+    def test_group_bits_presets_and_backups(self):
+        win, s, find = self.win, self.win.s, self.find
+        win.run(s.read_all)
+        self.idle()
+        s.save_group('flags', 'A1[0], A3')
+        gi = len(s.profile.groups) - 1
+        self.assertEqual(win.rail.page(), 'groups')
+        QtTest.QTest.mouseClick(win.group_insp.ones_btn, QtCore.Qt.LeftButton)
+        self.assertEqual((s.val[0][0] & 1, s.val[0][2]), (1, 31))
+        self.assertEqual(win.group_insp.rows.topLevelItem(0).text(0), 'A1[0]')
+        win.save_preset()                                       # the selected group
+        self.assertEqual(s.profile.presets[0].scope, 'flags')
+        self.assertEqual([k for k, _t in tree_items(win)], ['all', 'group', 'preset'])      # under its group
+        QtTest.QTest.mouseClick(win.group_insp.zeros_btn, QtCore.Qt.LeftButton)
+        self.assertEqual(s.val[0][2], 0)
+        folder = os.environ['SPICONTROL_BACKUPS']
+        before = set(os.listdir(folder))
+        menu = win.preset_menu(0)
+        self.addCleanup(menu.deleteLater)
+        find(menu, 'Load and write').trigger()                  # backs up, loads and writes in the worker
+        self.idle()
+        self.assertEqual(s.val[0][2], 31)
+        self.assertEqual(s.pending_count(), 0)
+        self.assertEqual(win.links.get('ni').backend.mem[(0, None, 3)], 31)
+        new = set(os.listdir(folder)) - before
+        self.assertEqual(len(new), 1)
+        self.assertTrue(next(iter(new)).startswith('worker_'))
+        first = win.backup('again')
+        self.assertEqual(win.backup('and again'), first)        # nothing changed since: no new file
+        self.assertEqual(len(set(os.listdir(folder)) - before), 2)
+        self.assertTrue(win._update_title() is None and win.prof_label.text().endswith('•'))
+
+    def test_lookup_table_sweep_progress_and_write_check(self):
+        win, s = self.win, self.win.s
+        columns, rows = m.read_table_text('deg,A,B\n0,1,2\n90,3,4\n')
+        s.save_lookup('phase', columns, rows, {'A': 'A3', 'B': 'A4'})
+        self.assertEqual(win.rail.page(), 'tables')
+        self.assertTrue(win.lookup_insp.isVisible())
+        self.assertEqual(win.lookup_insp.table.rowCount(), 2)
+        win.lookup_insp.value.setText('80')
+        win.lookup_insp._find()
+        win.lookup_insp._apply()
+        self.assertEqual((s.val[0][2], s.val[0][3]), (3, 4))
+        self.assertIn('row 2', win.lookup_insp.info.text())
+        statuses = []
+        win.runner.progress.connect(statuses.append)
+        a1 = s.resolve_name('A1')
+        win.run(s.sweep, a1, 0, 3, 1, 1, s.resolve_name('A2'), 'keep', '')
+        self.idle()
+        self.assertTrue(any(t.startswith('Sweep A1 · 4 of 4') for t in statuses), statuses)
+        self.assertIn('Sweep A1 · 4 steps', s.status)
+        self.assertEqual(win.links.get('ni').backend.mem[(0, None, 1)], 3)
+        win.set_verify(True)
+        self.assertTrue(win.settings.value('verify', type=bool))
+        backend = win.links.get('ni').backend
+        write = backend.write
+        backend.write = lambda chip, reg, value, protocol: write(chip, reg, value ^ 1, protocol)
+        s.set_value(0, 4)
+        win.run(s.write_all)
+        self.idle()
+        self.assertTrue(any('read back' in str(d) for d in self.dialogs), self.dialogs)
+        self.assertTrue(s.pending(0, 0))
+        backend.write = write
+        win.set_verify(False)
+
+    def test_settings_files_apply_in_order_with_auto_write(self):
+        win, s = self.win, self.win.s
+        paths = []
+        for n, text in enumerate(('A1, 5\nA2, 6\n', 'A2, 7\n', 'A9, 1\n', 'A3, 1\n')):
+            paths.append(os.path.join(self.folder.name, 'step%d.csv' % n))
+            with open(paths[-1], 'w') as f:
+                f.write(text)
+        s.set_auto(True)
+        with patch.object(QtWidgets.QFileDialog, 'getOpenFileNames', return_value=(paths, '')), \
+                patch.object(QtWidgets.QMessageBox, 'warning') as warned:
+            win.apply_settings_dialog()
+            self.idle()
+            until(lambda: warned.called)
+        mem = win.links.get('ni').backend.mem
+        self.assertEqual((mem[(0, None, 1)], mem[(0, None, 2)]), (5, 7))     # the second file came later
+        self.assertIn('A9: unknown name', warned.call_args[0][2])
+        self.assertNotEqual(s.val[0][2], 1)                                   # the fourth never ran
+        s.set_auto(False)
+
+    def test_tile_read_write_buttons_and_keys(self):
+        win, s, tiles = self.win, self.win.s, self.win.tiles
+        left, none = QtCore.Qt.LeftButton, QtCore.Qt.NoModifier
+        backend = win.links.get('ni').backend
+        reads, read = [], backend.read
+        backend.read = lambda chip, reg, protocol: (reads.append(reg.addr), read(chip, reg, protocol))[1]
+        s.select_reg(0)
+        self.assertFalse(tiles.shows_actions(2))                    # hidden until hovered or selected
+        QtWidgets.QApplication.sendEvent(tiles, QtGui.QMouseEvent(            # hover (no button)
+            QtCore.QEvent.MouseMove, QtCore.QPointF(tiles.geo[2]['rect'].center()), QtCore.Qt.NoButton,
+            QtCore.Qt.NoButton, none))
+        self.assertTrue(tiles.shows_actions(2))
+        QtTest.QTest.mouseClick(tiles, left, none, tiles.geo[2]['read'].center())
+        self.idle()
+        self.assertEqual((reads, s.sel), ([3], ('reg', 2)))
+        s.set_value(2, 9)
+        QtTest.QTest.mouseClick(tiles, left, none, tiles.geo[2]['write'].center())
+        self.idle()
+        self.assertEqual(backend.mem[(0, None, 3)], 9)
+        self.assertIn('Write A3 (W)', tiles.tip(tiles.geo[2]['write'].center()))
+        tiles.setFocus()
+        s.set_value(2, 4)
+        QtTest.QTest.keyClick(tiles, QtCore.Qt.Key_W)                 # W writes the selection
+        self.idle()
+        self.assertEqual(backend.mem[(0, None, 3)], 4)
+        QtTest.QTest.keyClick(tiles, QtCore.Qt.Key_R)                 # R reads it
+        self.idle()
+        self.assertEqual(reads[-1], 3)
+        s.select_regs([0, 1])
+        QtTest.QTest.keyClick(tiles, QtCore.Qt.Key_R)
+        self.idle()
+        self.assertEqual(reads[-2:], [1, 2])
+        win.set_view(2)                                              # the same on variable tiles
+        grid = win.vargrid
+        j = next(n for n, w in enumerate(grid.vars) if w.name == 'bits')
+        s.select_var(grid.vars[j])
+        self.assertTrue(grid.shows_actions(j))
+        QtTest.QTest.mouseClick(grid, left, none, grid.geo[j]['read'].center())
+        self.idle()
+        self.assertEqual(reads[-2:], [2, 1])                         # its registers, most significant first
+        win.set_view(0)
+
+    @staticmethod
+    def wheel(widget, up=True, ctrl=False, pos=QtCore.QPointF(5, 5)):
+        e = QtGui.QWheelEvent(pos, pos, QtCore.QPoint(0, 0), QtCore.QPoint(0, 120 if up else -120), QtCore.Qt.NoButton,
+                              QtCore.Qt.ControlModifier if ctrl else QtCore.Qt.NoModifier, QtCore.Qt.NoScrollPhase, False)
+        e.ignore()                              # as from the mouse: Qt passes an ignored event on to the parents
+        QtWidgets.QApplication.sendEvent(widget, e)
+
+    def test_wheel_never_scrolls_the_page_while_editing(self):
+        win, s, tiles = self.win, self.win.s, self.win.tiles
+        s.load(m.Profile('tall', chips=[m.Chip('SS0')], registers=[m.Register(a, 5) for a in range(1, 121)]))
+        win.resize(900, 500)
+        QtTest.QTest.qWait(30)
+        bar = win.tiles_scroll.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)                         # the page can scroll
+        bar.setValue(bar.maximum() // 2)
+        i = next(n for n, g in enumerate(tiles.geo) if tiles.visibleRegion().contains(g['rect']))
+        s.set_value(i, 10)
+        tiles.open_editor(i)
+        before = bar.value()
+        self.wheel(tiles.editor)                                     # over the editor
+        self.assertEqual((s.val[0][i], bar.value()), (11, before))   # one step, and the page stays
+        self.wheel(tiles, up=False, pos=QtCore.QPointF(tiles.geo[i]['rect'].bottomRight()) + QtCore.QPointF(2, 2))
+        self.assertEqual((s.val[0][i], bar.value()), (10, before))   # elsewhere over the tiles too
+        tiles.close_editor()
+        self.wheel(tiles, up=False)                                  # not editing: the wheel scrolls again
+        self.assertNotEqual(bar.value(), before)
+
+    def test_wheel_in_the_value_editor(self):
+        win, s, tiles = self.win, self.win.s, self.win.tiles
+        s.set_value(1, 10)
+        tiles.open_editor(1)
+        self.wheel(tiles.editor)
+        self.assertEqual((tiles.editor.text(), s.val[0][1]), ('11', 11))
+        self.wheel(tiles.editor, up=False, ctrl=True)               # Ctrl: ten steps
+        self.assertEqual(s.val[0][1], 1)
+        self.wheel(tiles.editor, up=False, ctrl=True)               # stops at 0
+        self.assertEqual(s.val[0][1], 0)
+        self.assertTrue(tiles.editor.isVisible())                   # the editor stays open
+        tiles.close_editor()
+        s.set_auto(True)                                            # with Auto-write each step is written
+        tiles.open_editor(1)
+        self.wheel(tiles.editor)
+        self.idle()
+        self.assertEqual(win.links.get('ni').backend.mem[(0, None, 2)], 1)
+        s.set_auto(False)
+        tiles.close_editor()
+        win.set_view(2)                                             # a variable steps by its own step
+        grid = win.vargrid
+        j = next(n for n, w in enumerate(grid.vars) if w.name == 'A3')
+        s.set_var(grid.vars[j], 30)
+        s.set_step(grid.vars[j], 4, True)
+        grid.open_editor(j)
+        self.wheel(grid.editor)
+        self.assertEqual(s.watch_raw(grid.vars[j]), 2)              # 30 + 4 wraps around in 5 bits
+        grid.close_editor()
+        win.set_view(0)
+
+    def test_right_panel_pages(self):
+        win, s, rail = self.win, self.win.s, self.win.rail
+        self.assertEqual(rail.page(), 'groups')
+        self.assertEqual(list(rail.tabs), ['groups', 'tables', 'details'])
+        self.assertFalse(win.sel_bar.isVisible())
+        tiles = win.tiles
+        QtTest.QTest.mouseClick(tiles, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, tiles.geo[2]['rect'].center())
+        self.assertEqual(rail.page(), 'groups')                     # a plain click keeps the page
+        QtTest.QTest.mouseDClick(tiles, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, tiles.geo[2]['rect'].center())
+        self.assertEqual(rail.page(), 'details')                    # a double-click shows the details
+        self.assertIs(win.insp_stack.currentWidget(), win.reg_insp)
+        self.assertFalse(tiles.editor.isVisible())
+        rail.show_page('tables')
+        win.set_editing(True)                                       # the layout editor is on Details
+        self.assertEqual(rail.page(), 'details')
+        self.assertIs(win.insp_stack.currentWidget(), win.layout_insp)
+        win.set_editing(False)
+        self.assertEqual(rail.page(), 'tables')                     # and the page comes back
+        rail.show_page('groups')
+        self.assertTrue(rail.all_panel.isVisible())                 # All registers, with its own presets
+        self.assertIn('all registers', rail.save_title.text())
+        win.run(s.read_all)
+        self.idle()
+        rail.save_name.setText('baseline')
+        rail._save()
+        self.assertTrue(rail.preset_panel.isVisible())              # the new preset is selected
+        self.assertEqual(rail.p_name.text(), 'baseline')
+        self.assertEqual(tree_items(win)[:2], [('all', 'All registers'), ('preset', 'baseline')])
+        rail.p_name.setText('base')                                 # renamed in place
+        rail.p_name.editingFinished.emit()
+        self.assertEqual(s.profile.presets[0].name, 'base')
+        self.assertEqual(rail.tabs['groups'].text(), 'Groups')
+        self.assertIn('exactly', rail.p_diff.text())
+        rail.p_load.click()                                         # load, change in the array, save back
+        self.assertTrue(rail.tree.currentItem().font(0).bold())    # the preset loaded last
+        s.set_value(0, (s.val[0][0] + 1) % 32)
+        self.assertIn('1 register in the array differ', rail.p_diff.text())
+        rail.p_update.click()
+        self.assertIn('exactly', rail.p_diff.text())
+        self.assertEqual(s.profile.presets[0].values['SS0'][1][0], s.val[0][0])
+        # a Read button on every group row (and on All registers)
+        s.save_group('pair', 'A2-A3')
+        self.assertEqual(len(rail.read_buttons), 2)
+        reads = []
+        win.links.get('ni').backend.read = lambda chip, reg, protocol: reads.append(reg.addr) or 0
+        rail.read_buttons[1].click()
+        self.idle()
+        self.assertEqual(reads, [2, 3])
+        # the group panel stays while tiles are picked, and takes them in
+        s.select_reg(3)
+        self.assertTrue(win.group_insp.isVisible())
+        add = next(b for b in win.group_insp.findChildren(QtWidgets.QPushButton) if b.text() == 'Add selected')
+        add.click()
+        self.assertEqual(s.profile.groups[-1].range_text(), 'A2-A4')
+        s.select_regs([0, 1])
+        self.assertTrue(win.sel_bar.isVisible())
+        self.assertFalse(win.sel_bar.width_btn.isVisible())         # layout buttons only in Edit layout
+        win.sel_bar._keep_first()
+        self.assertEqual(s.sel, ('reg', 0))
+        self.assertFalse(win.sel_bar.isVisible())
+        s.select_regs([0, 1])
+        win.new_group()                                             # a new group shows its page
+        self.assertEqual(rail.page(), 'groups')
+        self.assertTrue(win.group_insp.name.hasFocus() or not win.isActiveWindow())
+        self.assertIn('worker', win.prof_label.toolTip() + win.prof_label.text())
+        self.assertIn('A1–A4 · 5-bit', win.prof_label.toolTip())
+
     def test_application_quit_during_io_subprocess(self):
         code = textwrap.dedent('''
             import os, tempfile, time
@@ -556,6 +1032,7 @@ class WorkerGui(unittest.TestCase):
             app.exec_()
             assert not win.runner.thread.isRunning()
             assert closed
+            SpiControl.teardown(app, win)       # as main() does: a fixed order, no crash at exit
             print('clean exit')
         ''')
         result = subprocess.run([sys.executable, '-c', code], cwd=ROOT, timeout=15,

@@ -121,6 +121,14 @@ QToolButton#FileBtn:hover { border-color: #A9A59A; }
 QToolButton#FileBtn::menu-indicator { image: none; width: 0; }
 
 QLabel#Eyebrow { font-size: 8pt; font-weight: 600; color: #4F5257; }
+QWidget#TabBar { background: #FFFFFF; border-bottom: 1px solid #E6E3DB; }
+QPushButton[tab="true"] { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent;
+    padding: 0 7px; min-height: 36px; color: #4F5257; font-weight: 600; }
+QPushButton[tab="true"]:hover { color: #1B1C1E; background: transparent; }
+QPushButton[tab="true"]:checked { color: #1D4E89; border-bottom-color: #1D4E89; background: transparent; }
+QFrame#SelBar { background: #E3EAF4; border: 1px solid #A9BCD6; border-radius: 6px; }
+QPushButton#ProfileBtn { border: 0; background: transparent; font-weight: 600; padding: 0 6px; text-align: left; }
+QPushButton#ProfileBtn:hover { background: #ECEAE4; }
 QLabel#Muted { color: #5F6268; }
 QLabel#Title { font-size: 15pt; font-weight: 600; }
 QTreeWidget, QListWidget { background: transparent; border: 0; outline: 0; }
@@ -155,6 +163,16 @@ def set_prop(widget, name, value):
         widget.setProperty(name, value)
         widget.style().unpolish(widget)
         widget.style().polish(widget)
+
+
+def unsent_edge(background):
+    """Border / dot colour for an unsent-change background: the default keeps its orange."""
+    if background.upper() == ORANGE_SOFT.upper():
+        return ORANGE
+    c = QtGui.QColor(background)
+    if c.hue() < 0 or c.saturation() < 20:                     # grey
+        return QtGui.QColor.fromHsv(0, 0, 110).name()
+    return QtGui.QColor.fromHsv(c.hue(), max(150, min(255, c.saturation() * 3)), 180).name()
 
 
 def dot_icon(on, color=ACCENT, size=10):
@@ -213,17 +231,29 @@ class FlowLayout(QtWidgets.QLayout):
         return size
 
     def _do_layout(self, rect, test):
-        x, y, line_h = rect.x(), rect.y(), 0
         sp = self.spacing()
+        lines, line, x = [], [], rect.x()
         for item in self._items:
+            if item.isEmpty():                  # a hidden widget takes no room
+                continue
             hint = item.sizeHint()
-            if x + hint.width() > rect.right() + 1 and line_h > 0:
-                x, y, line_h = rect.x(), y + line_h + sp, 0
-            if not test:
-                item.setGeometry(QRect(QPoint(x, y), hint))
+            if line and x + hint.width() > rect.right() + 1:
+                lines.append(line)
+                line, x = [], rect.x()
+            line.append((item, hint))
             x += hint.width() + sp
-            line_h = max(line_h, hint.height())
-        return y + line_h - rect.y()
+        if line:
+            lines.append(line)
+        y = rect.y()
+        for n, line in enumerate(lines):
+            line_h = max(h.height() for _i, h in line)
+            if not test:
+                x = rect.x()
+                for item, hint in line:          # centred in the line: labels sit level with buttons
+                    item.setGeometry(QRect(QPoint(x, y + (line_h - hint.height()) // 2), hint))
+                    x += hint.width() + sp
+            y += line_h + (sp if n < len(lines) - 1 else 0)
+        return y - rect.y()
 
     def clear(self):
         while self._items:
@@ -252,6 +282,8 @@ class TileGrid(QtWidgets.QWidget):
     MIN_K, MAX_K = 0.6, 1.8
     scaleChanged = QtCore.pyqtSignal(float)
     addRequested = QtCore.pyqtSignal()          # the "+" tile of the layout editor
+    menuRequested = QtCore.pyqtSignal(int, QPoint)      # register index (-1: empty space), global position
+    detailsRequested = QtCore.pyqtSignal()      # a tile was double-clicked: show its details
 
     def __init__(self, session, run, scale=1.0, parent=None):
         super().__init__(parent)
@@ -259,16 +291,25 @@ class TileGrid(QtWidgets.QWidget):
         self.run = run
         self.editing = False                    # Edit layout: clicks select, values are not changed
         self.add_rect = None
+        self.band = QtWidgets.QRubberBand(QtWidgets.QRubberBand.Rectangle, self)
+        self.band_from = None                   # press position that may start a box selection
+        self.band_base = []                     # selection kept by a Ctrl box selection
+        self.band_hits = None                   # registers inside the box while dragging
+        self.anchor = 0                         # Shift+click selects from here
+        self.unsent, self.unsent_soft = ORANGE, ORANGE_SOFT     # View > Colours changes them
         self.geo = []
         self.hover = None
+        self.hover_tile = None                  # tile under the mouse: it shows its R / W buttons
         self.edit_i = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.editor = QtWidgets.QLineEdit(self)
         self.editor.setProperty('mono', True)
         self.editor.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.editor.setToolTip('Decimal, 0x… or 0b… · Enter to apply, Esc to cancel')
+        self.editor.setToolTip('Decimal, 0x… or 0b… · Enter to apply, Esc to cancel\n'
+                               'Mouse wheel: up / down by one step (Ctrl: ten steps), applied at once')
         self.editor.hide()
+        self.busy = lambda: False               # the window says when a transfer runs (wheel steps wait)
         self.editor.installEventFilter(self)
         self._committing = False
         self.k = max(self.MIN_K, min(self.MAX_K, float(scale)))
@@ -291,7 +332,15 @@ class TileGrid(QtWidgets.QWidget):
         self.f_val = mono(10.5 * k, True)
         self.f_name = mono(8.5 * k)
         self.f_mark = sans(9 * k, QtGui.QFont.Bold)
+        self.f_act = sans(7 * k, QtGui.QFont.Bold)
         self.editor.setFont(mono(10 * k))
+
+    def set_unsent_color(self, background):
+        """Background of registers with unsent changes (View > Unsent colour); the border, dot
+        and underline get a stronger shade of the same hue."""
+        self.unsent_soft = background
+        self.unsent = unsent_edge(background)
+        self.update()
 
     def set_scale(self, k):
         k = max(self.MIN_K, min(self.MAX_K, round(k, 2)))
@@ -300,11 +349,25 @@ class TileGrid(QtWidgets.QWidget):
         self.k = k
         self._size()
         self.relayout()
-        if self.s.sel[0] == 'reg':
-            self.ensure_visible(self.s.sel[1])
+        self._show_selection()
         self.scaleChanged.emit(k)
 
+    def _show_selection(self):
+        if self.s.sel[0] == 'reg':
+            self.ensure_visible(self.s.sel[1])
+
+    def _wheel_event(self, e):
+        """While a value is open the wheel steps it and nothing scrolls.  A real wheel event arrives
+        ignored; it must be accepted here, or Qt hands it on to the scroll area as well."""
+        e.accept()
+        delta = e.angleDelta().y() or e.angleDelta().x()
+        if delta and not self.busy():
+            self._wheel(1 if delta > 0 else -1, 10 if e.modifiers() & Qt.ControlModifier else 1)
+
     def wheelEvent(self, e):
+        if self.edit_i is not None and self.editor.isVisible():
+            self._wheel_event(e)                # anywhere over the tiles while editing
+            return
         if e.modifiers() & Qt.ControlModifier:
             self.set_scale(self.k + (0.1 if e.angleDelta().y() > 0 else -0.1))
             e.accept()
@@ -353,7 +416,34 @@ class TileGrid(QtWidgets.QWidget):
         for b, gap in zip(shown, gaps):
             bits.append((b, QRect(x, bits_top, cw, self.bits_h)))
             x += cw + gap
-        return {'rect': rect, 'value': value, 'head': head, 'name': name, 'bits': bits}
+        return dict({'rect': rect, 'value': value, 'head': head, 'name': name, 'bits': bits}, **self._action_rects(name))
+
+    def _action_rects(self, name):
+        """Small Read / Write buttons at the right end of the name row (shown on hover or selection)."""
+        a = self.name_h + max(1, int(round(3 * self.k)))
+        write = QRect(name.right() - a + 1, name.top() + (name.height() - a) // 2, a, a)
+        read = QRect(write.left() - a - max(2, int(round(3 * self.k))), write.top(), a, a)
+        return {'read': read, 'write': write}
+
+    def shows_actions(self, i):
+        """The R / W buttons appear on the tile under the mouse and on the one selected tile."""
+        if self.editing or self.s.pick is not None or self.band.isVisible():
+            return False
+        return i == self.hover_tile or self._chosen() == {i}
+
+    def _paint_actions(self, p, g, i, can_read, can_write, pend, dark):
+        z = self.k
+        for part, text, ok in (('read', 'R', can_read), ('write', 'W', can_write)):
+            r = QRectF(g[part]).adjusted(0.5, 0.5, -0.5, -0.5)
+            hot = self.hover == (i, part) and ok
+            edge = ACCENT if hot else (self.unsent if part == 'write' and pend and ok else LINE2)
+            p.setPen(QtGui.QPen(QtGui.QColor(edge), 1.2 if hot or (part == 'write' and pend) else 1))
+            p.setBrush(QtGui.QColor(ACCENT_SOFT if hot else '#FFFFFF' if not dark else '#F4F3EF'))
+            p.drawRoundedRect(r, 3 * z, 3 * z)
+            p.setFont(self.f_act)
+            color = (ACCENT if hot else self.unsent if part == 'write' and pend else INK2) if ok else '#B9B7B0'
+            p.setPen(QtGui.QColor(color))
+            p.drawText(r, Qt.AlignCenter, text)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -369,17 +459,22 @@ class TileGrid(QtWidgets.QWidget):
         p.setRenderHint(QtGui.QPainter.Antialiasing)
         k = s.chip
         online = s.online(k)
-        sel_i = s.sel[1] if s.sel[0] == 'reg' else None
-        hl = set()
+        chosen = set(self.band_hits) if self.band_hits is not None else (
+            set(s.multi) if s.sel[0] == 'regs' else {s.sel[1]} if s.sel[0] == 'reg' else set())
+        hl, ring = set(), {}
         if s.sel[0] == 'watch' and s.sel[1] < len(s.profile.watches):
             hl = {a for a, _b in s.profile.watches[s.sel[1]].bits}
+        elif s.sel[0] == 'var' and s.var is not None:
+            hl = {a for a, _b in s.var.bits}
         elif s.sel[0] == 'group' and s.sel[1] < len(s.profile.groups):
             hl = set(s.profile.groups[s.sel[1]].addresses)
+            ring = s.profile.groups[s.sel[1]].masks         # a group's bits of a register it holds in part
         picked = {x: lab for lab, x in s.pick_labels() if x is not None}
         clip = ev.rect()
         for i, g in enumerate(self.geo):
             if g['rect'].intersects(clip):
-                self._paint_tile(p, i, g, k, online, i == sel_i, s.reg(i).addr in hl, picked)
+                reg = s.reg(i)
+                self._paint_tile(p, i, g, k, online, i in chosen, reg.addr in hl, picked, ring.get(reg.addr, 0))
         if self.add_rect is not None and self.add_rect.intersects(clip):
             r = QRectF(self.add_rect).adjusted(1, 1, -1, -1)
             p.setPen(QtGui.QPen(QtGui.QColor(ACCENT if self.hover == 'add' else '#BDB8AC'), 1.2, Qt.DashLine))
@@ -392,24 +487,29 @@ class TileGrid(QtWidgets.QWidget):
             p.drawText(r.adjusted(0, r.height() / 3, 0, 0), Qt.AlignCenter, 'Add register')
         p.end()
 
-    def _paint_tile(self, p, i, g, k, online, sel, hil, picked):
+    def _paint_tile(self, p, i, g, k, online, sel, hil, picked, ring=0):
         s = self.s
         reg = s.reg(i)
         v = s.val[k][i]
         unknown = v is None
         dim = s.unconfirmed_mask(k, i)
         pend = s.pending(k, i)
-        bg = ACCENT_SOFT if sel else ORANGE_SOFT if pend else RO_BG if (reg.ro or not online) else CARD
-        border = ACCENT if (sel or hil) else ORANGE if pend else LINE
+        # A register's own colour (right-click) is the whole background in every state; then
+        # unsent shows as a thicker border plus the dot, and selection as the blue border.
+        bg = reg.color or (ACCENT_SOFT if sel else self.unsent_soft if pend else RO_BG if (reg.ro or not online) else CARD)
+        border = ACCENT if (sel or hil) else self.unsent if pend else LINE
+        thick = sel or hil or (pend and reg.color)
         r = QRectF(g['rect']).adjusted(1, 1, -1, -1)
-        p.setPen(QtGui.QPen(QtGui.QColor(border), 2 if (sel or hil) else 1))
+        p.setPen(QtGui.QPen(QtGui.QColor(border), 2.5 if thick and reg.color else 2 if thick else 1))
         p.setBrush(QtGui.QColor(bg))
         p.drawRoundedRect(r, 6, 6)
+        dark = bool(reg.color) and QtGui.QColor(reg.color).lightnessF() < 0.5      # light text on it
+        ink, ink3 = ('#FFFFFF', '#E4E2DC') if dark else (INK, INK3)
         # address and markers
         z = self.k
         head = g['head']
         p.setFont(self.f_addr)
-        p.setPen(QtGui.QColor(INK3))
+        p.setPen(QtGui.QColor(ink3))
         text = 'A%d' % reg.addr
         p.drawText(head, Qt.AlignLeft | Qt.AlignVCenter, text)
         x = head.left() + QtGui.QFontMetrics(self.f_addr).horizontalAdvance(text) + 5 * z
@@ -421,7 +521,7 @@ class TileGrid(QtWidgets.QWidget):
             x += 12 * z
         if pend:
             p.setPen(Qt.NoPen)
-            p.setBrush(QtGui.QColor(ORANGE))
+            p.setBrush(QtGui.QColor(self.unsent))
             p.drawEllipse(QRectF(x, cy - 3.5 * z, 7 * z, 7 * z))
             x += 11 * z
         if reg.ro:
@@ -433,19 +533,23 @@ class TileGrid(QtWidgets.QWidget):
         value = g['value']
         text = '—' if unknown else str(v)
         p.setFont(self.f_val)
-        p.setPen(QtGui.QColor(INK3 if unknown else DIM_TEXT if dim else INK))
+        p.setPen(QtGui.QColor(ink3 if unknown else (ink3 if dark else DIM_TEXT) if dim else ink))
         p.drawText(value, Qt.AlignRight | Qt.AlignVCenter, text)
         if not reg.ro:
             tw = QtGui.QFontMetrics(self.f_val).horizontalAdvance(text)
-            pen = QtGui.QPen(QtGui.QColor(ORANGE if pend else '#BDB8AC'), 1, Qt.DashLine)
+            pen = QtGui.QPen(QtGui.QColor(self.unsent if pend else '#BDB8AC'), 1, Qt.DashLine)
             p.setPen(pen)
             p.drawLine(value.right() - tw, value.bottom(), value.right(), value.bottom())
-        # name
+        # name, and the R / W buttons at its end on hover or selection
         nm = reg.title()
+        name = g['name']
+        if self.shows_actions(i):
+            name = QRect(name.left(), name.top(), max(4, g['read'].left() - 4 - name.left()), name.height())
+            self._paint_actions(p, g, i, online, online and not reg.ro and v is not None, pend, dark)
         p.setFont(self.f_name)
-        p.setPen(QtGui.QColor(INK if nm else INK3))
+        p.setPen(QtGui.QColor(ink if nm else ink3))
         fm = QtGui.QFontMetrics(self.f_name)
-        p.drawText(g['name'], Qt.AlignLeft | Qt.AlignVCenter, fm.elidedText(nm or '—', Qt.ElideRight, g['name'].width()))
+        p.drawText(name, Qt.AlignLeft | Qt.AlignVCenter, fm.elidedText(nm or '—', Qt.ElideRight, name.width()))
         # bits
         for b, br in g['bits']:
             on = not unknown and (v >> b) & 1
@@ -464,6 +568,10 @@ class TileGrid(QtWidgets.QWidget):
                 p.setPen(Qt.NoPen)
                 p.setBrush(QtGui.QColor(ACCENT if on else ZERO))
             p.drawRoundedRect(rf, 2 * z, 2 * z)
+            if (ring >> b) & 1:
+                p.setPen(QtGui.QPen(QtGui.QColor(ACCENT), 1.6))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(QRectF(br).adjusted(-2, -2, 2, 2), 3 * z, 3 * z)
             if self.hover == (i, b):
                 p.setPen(QtGui.QPen(QtGui.QColor(INK), 1.2))
                 p.setBrush(Qt.NoBrush)
@@ -475,6 +583,10 @@ class TileGrid(QtWidgets.QWidget):
             if g['rect'].contains(pos):
                 if self.editing:
                     return i, 'tile', None
+                if self.shows_actions(i):
+                    for part in ('read', 'write'):
+                        if g[part].contains(pos):
+                            return i, part, None
                 for b, br in g['bits']:
                     if br.adjusted(-1, -3, 1, 3).contains(pos):
                         return i, 'bit', b
@@ -485,18 +597,51 @@ class TileGrid(QtWidgets.QWidget):
             return None, 'add', None
         return None, None, None
 
+    def _chosen(self):
+        s = self.s
+        return set(s.multi) if s.sel[0] == 'regs' else {s.sel[1]} if s.sel[0] == 'reg' else set()
+
     def mousePressEvent(self, e):
+        """Click: as before.  Ctrl+click adds or removes a register, Shift+click selects a run,
+        and dragging from empty space (with Ctrl, or in Edit layout, from anywhere) draws a box."""
         if e.button() != Qt.LeftButton:
             return
         i, part, b = self.hit(e.pos())
         if part == 'add':
             self.addRequested.emit()
             return
-        if i is None:
-            return
-        self.setFocus()
         s = self.s
+        self.setFocus()
+        mods = e.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)
+        if s.pick is None and mods:
+            chosen = self._chosen() if mods & Qt.ControlModifier else set()
+            if i is not None and mods & Qt.ShiftModifier:
+                lo, hi = sorted((self.anchor, i))
+                s.select_regs(chosen | set(range(lo, hi + 1)))
+            elif i is not None:
+                chosen ^= {i}
+                if chosen:
+                    s.select_regs(chosen)
+                self.anchor = i
+            self.band_from, self.band_base = e.pos(), sorted(self._chosen())
+            return
+        if i is None:
+            if s.pick is None:
+                self.band_from, self.band_base = e.pos(), []
+            return
         reg = s.reg(i)
+        self.anchor = i
+        if self.editing:
+            s.select_reg(i)
+            self.band_from, self.band_base = e.pos(), []
+            return
+        if part in ('read', 'write'):
+            s.select_reg(i)
+            if part == 'read' and s.online(s.chip):
+                self.run(s.read_one, i)
+            elif part == 'write' and s.online(s.chip) and not reg.ro and s.val[s.chip][i] is not None:
+                self.run(s.write_one, i)
+            return
         if part == 'bit':
             if s.pick is not None:
                 s.pick_bit(reg.addr, b)
@@ -510,20 +655,49 @@ class TileGrid(QtWidgets.QWidget):
 
     def mouseDoubleClickEvent(self, e):
         i, part, _b = self.hit(e.pos())
-        if i is not None and part == 'tile' and not self.s.reg(i).ro and not self.editing:
-            self.open_editor(i)
+        if i is not None and part == 'tile':
+            self.detailsRequested.emit()        # values are typed by clicking the value (or Enter)
+
+    def mouseReleaseEvent(self, e):
+        if self.band.isVisible():
+            self.band.hide()
+            hits = self.band_hits or []
+            self.band_hits = None
+            if hits:
+                self.s.select_regs(hits)
+                self.anchor = hits[0]
+            self.update()
+        self.band_from = None
+        self.band_hits = None
+
+    def contextMenuEvent(self, e):
+        i, _part, _b = self.hit(e.pos())
+        self.setFocus()
+        self.menuRequested.emit(-1 if i is None else i, e.globalPos())
 
     def mouseMoveEvent(self, e):
+        if self.band_from is not None and e.buttons() & Qt.LeftButton:
+            if self.band.isVisible() or (e.pos() - self.band_from).manhattanLength() > 6:
+                box = QRect(self.band_from, e.pos()).normalized()
+                self.band.setGeometry(box)
+                self.band.show()
+                self.band_hits = sorted(set(self.band_base) |
+                                        {n for n, g in enumerate(self.geo) if g['rect'].intersects(box)})
+                area = self.parent().parent() if self.parent() else None
+                if isinstance(area, QtWidgets.QScrollArea):
+                    area.ensureVisible(e.pos().x(), e.pos().y(), 4, 24)      # scroll while dragging
+                self.update()
+                return
         i, part, b = self.hit(e.pos())
-        new = (i, b) if part == 'bit' else 'add' if part == 'add' else None
-        if new != self.hover:
-            self.hover = new
+        new = (i, b) if part == 'bit' else (i, part) if part in ('read', 'write') else 'add' if part == 'add' else None
+        if new != self.hover or i != self.hover_tile:
+            self.hover, self.hover_tile = new, i
             self.update()
-        self.setCursor(Qt.PointingHandCursor if part in ('bit', 'value', 'add') else Qt.ArrowCursor)
+        self.setCursor(Qt.PointingHandCursor if part in ('bit', 'value', 'add', 'read', 'write') else Qt.ArrowCursor)
 
     def leaveEvent(self, e):
-        if self.hover is not None:
-            self.hover = None
+        if self.hover is not None or self.hover_tile is not None:
+            self.hover = self.hover_tile = None
             self.update()
 
     def event(self, e):
@@ -548,6 +722,11 @@ class TileGrid(QtWidgets.QWidget):
         if self.editing:
             return 'A%d %s · click to change its address, width, name or fields' % (reg.addr, reg.title())
         v = s.val[s.chip][i]
+        if part == 'read':
+            return 'Read A%d from the chip (R)' % reg.addr
+        if part == 'write':
+            return ('A%d is read-only' % reg.addr if reg.ro else 'Write A%d (W)%s' % (
+                reg.addr, ' · unsent change' if s.pending(s.chip, i) else ' · sends the value shown'))
         if part == 'bit':
             text = 'A%d bit %d' % (reg.addr, b)
             if reg.bit_name(b):
@@ -573,8 +752,14 @@ class TileGrid(QtWidgets.QWidget):
         s = self.s
         if not self.geo:
             return super().keyPressEvent(e)
-        i = s.sel[1] if s.sel[0] == 'reg' else 0
+        i = s.sel[1] if s.sel[0] == 'reg' else s.multi[0] if s.sel[0] == 'regs' else 0
         key = e.key()
+        if e.matches(QtGui.QKeySequence.SelectAll):
+            s.select_regs(range(len(self.geo)))
+            return
+        if key == Qt.Key_Escape and s.sel[0] == 'regs':
+            s.select_reg(i)
+            return
         if key in (Qt.Key_Left, Qt.Key_Right):
             s.select_reg(max(0, min(len(self.geo) - 1, i + (1 if key == Qt.Key_Right else -1))))
         elif key in (Qt.Key_Up, Qt.Key_Down):
@@ -586,6 +771,9 @@ class TileGrid(QtWidgets.QWidget):
                 s.select_reg(min(row)[1])
         elif key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_F2) and not s.reg(i).ro and not self.editing:
             self.open_editor(i)
+        elif key in (Qt.Key_R, Qt.Key_W) and not e.modifiers() and not self.editing:
+            self.run(s.read_selected if key == Qt.Key_R else s.write_selected)
+            return
         else:
             return super().keyPressEvent(e)
         self.ensure_visible(s.sel[1] if s.sel[0] == 'reg' else 0)
@@ -646,12 +834,438 @@ class TileGrid(QtWidgets.QWidget):
                     return True
             elif e.type() == QtCore.QEvent.FocusOut and self.edit_i is not None:
                 self._commit(focus_out=True)
+            elif e.type() == QtCore.QEvent.Wheel and self.edit_i is not None:
+                self._wheel_event(e)
+                return True
         return super().eventFilter(obj, e)
+
+    def _wheel(self, direction, times):
+        """One wheel step in the open editor: the value up or down, applied at once."""
+        from spi_model import parse_value
+        i, s = self.edit_i, self.s
+        reg = s.reg(i)
+        v, _err = parse_value(self.editor.text(), reg.full)
+        if v is None:
+            v = s.val[s.chip][i] or 0
+        v = max(0, min(reg.full, v + direction * times))
+        self.editor.setText(str(v))
+        set_prop(self.editor, 'bad', False)
+        self.run(s.type_value, i, str(v))
+
+
+class VarGrid(TileGrid):
+    """The variable view: one tile per variable instead of per register.
+
+    A watch spanning registers is one tile; a register holding several fields is one tile per
+    field (Session.variables).  Bits, the value editor, selection and zoom work as on the
+    register tiles; bit and value changes still go to the registers underneath."""
+    varMenu = QtCore.pyqtSignal(int, QPoint)        # variable index (-1: empty space), global position
+
+    def __init__(self, session, run, scale=1.0, parent=None):
+        self.vars = []
+        super().__init__(session, run, scale, parent)
+
+    # -- layout
+    def _inner(self, w):
+        n = w.width
+        if n <= 5:
+            return self.inner_narrow
+        if n <= 10:
+            return self.inner_wide
+        regs = len({a for a, _b in w.bits})
+        return n * self.cell_wide + (n - 1) * self.gap_in + (regs - 1) * 2 * self.gap_field
+
+    def relayout(self):
+        self.close_editor()
+        self.vars = self.s.variables() if self.s.profile else []
+        width = max(self.width(), self.inner_wide + 2 * self.pad)
+        x = y = 0
+        self.geo = []
+        for w in self.vars:
+            tw = min(width, self._inner(w) + 2 * self.pad)
+            if x and x + tw > width:
+                x, y = 0, y + self.tile_h + self.gap
+            self.geo.append(self._var_geo(QRect(x, y, tw, self.tile_h), w))
+            x += tw + self.gap
+        self.add_rect = None
+        h = y + self.tile_h if self.vars else 0
+        if self.minimumHeight() != h:
+            self.setMinimumHeight(h)
+        self.update()
+
+    def _var_geo(self, rect, w):
+        n = w.width
+        wide = n > 5
+        inner = rect.adjusted(self.pad, self.pad, -self.pad, -self.pad)
+        val_w = self.val_wide if wide or w.frac else self.val_narrow
+        top = inner.top()
+        value = QRect(inner.right() - val_w + 1, top, val_w, self.head_h)
+        head = QRect(inner.left(), top, inner.width() - val_w - 2, self.head_h)
+        name_top = top + self.head_h + self.sp1
+        name = QRect(inner.left(), name_top, inner.width(), self.name_h)
+        bits_top = name_top + self.name_h + self.sp2
+        order = list(range(n - 1, -1, -1))              # most significant first
+        gaps = []
+        for pos, kbit in enumerate(order):
+            if pos == len(order) - 1:
+                gaps.append(0)
+            elif w.bits[order[pos + 1]][0] != w.bits[kbit][0]:
+                gaps.append(2 * self.gap_field)         # the next bit is in another register
+            else:
+                gaps.append(self.gap_in if wide else self.gap_field)
+        room = inner.width() - sum(gaps)
+        cw = max(3, min(self.cell_wide if wide else self.cell_narrow, room // max(1, n)))
+        bits, x = [], inner.left()
+        for kbit, gap in zip(order, gaps):
+            bits.append((kbit, QRect(x, bits_top, cw, self.bits_h)))
+            x += cw + gap
+        return dict({'rect': rect, 'value': value, 'head': head, 'name': name, 'bits': bits}, **self._action_rects(name))
+
+    @staticmethod
+    def where(w):
+        """Short location: A32[4:0] in one register, A2-A5 or A10, A12 across several."""
+        regs = []
+        for a, _b in reversed(w.bits):
+            if a not in regs:
+                regs.append(a)
+        if len(regs) == 1:
+            return w.range_text()
+        lo, hi = min(regs), max(regs)
+        if len(regs) == hi - lo + 1:
+            return 'A%d-A%d' % (lo, hi)
+        return ', '.join('A%d' % a for a in regs)
+
+    # -- painting
+    def _chosen(self):
+        s = self.s
+        kind, n = s.sel
+        if kind == 'vars':
+            keys = {tuple(w.bits) for w in s.multi_vars}
+        elif kind == 'var' and s.var is not None:
+            keys = {tuple(s.var.bits)}
+        elif kind == 'watch' and n < len(s.profile.watches):
+            keys = {tuple(s.profile.watches[n].bits)}
+        else:
+            return set()
+        return {j for j, w in enumerate(self.vars) if tuple(w.bits) in keys}
+
+    def _ordered(self):
+        """Indices of the selected tiles in selection order."""
+        s = self.s
+        if s.sel[0] == 'vars':
+            where = {tuple(w.bits): j for j, w in enumerate(self.vars)}
+            return [where[tuple(w.bits)] for w in s.multi_vars if tuple(w.bits) in where]
+        return sorted(self._chosen())
+
+    def paintEvent(self, ev):
+        s = self.s
+        if not s.profile:
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        k = s.chip
+        online = s.online(k)
+        chosen = set(self.band_hits) if self.band_hits is not None else self._chosen()
+        kind, n = s.sel
+        near = set()                                    # bits related to the selection
+        if kind == 'group' and n < len(s.profile.groups):
+            g = s.profile.groups[n]
+            for a in g.addresses:
+                reg = s.reg(s.profile.index(a))
+                near.update((a, b) for b in range(reg.width) if (g.bits_of(reg) >> b) & 1)
+        elif kind in ('reg', 'regs'):
+            for i in s.selected_regs():
+                near.update((s.reg(i).addr, b) for b in range(s.reg(i).width))
+        clip = ev.rect()
+        for j, g in enumerate(self.geo):
+            if g['rect'].intersects(clip):
+                w = self.vars[j]
+                self._paint_var(p, j, g, w, k, online, j in chosen, bool(near) and any(x in near for x in w.bits))
+        p.end()
+
+    def _paint_var(self, p, j, g, w, k, online, sel, hil):
+        s = self.s
+        shown, known = s.watch_shown(w, k), s.watch_known(w, k)
+        raw = s.watch_raw(w, k)
+        pend, dim, ro = s.var_pending(w, k), s.var_dim(w, k), s.var_ro(w)
+        colors = {s.reg(i).color for i in s.var_masks(w)}
+        color = colors.pop() if len(colors) == 1 else ''
+        bg = color or (ACCENT_SOFT if sel else self.unsent_soft if pend else RO_BG if (ro or not online) else CARD)
+        border = ACCENT if (sel or hil) else self.unsent if pend else LINE
+        thick = sel or hil or (pend and color)
+        r = QRectF(g['rect']).adjusted(1, 1, -1, -1)
+        p.setPen(QtGui.QPen(QtGui.QColor(border), 2.5 if thick and color else 2 if thick else 1))
+        p.setBrush(QtGui.QColor(bg))
+        p.drawRoundedRect(r, 6, 6)
+        dark = bool(color) and QtGui.QColor(color).lightnessF() < 0.5
+        ink, ink3 = ('#FFFFFF', '#E4E2DC') if dark else (INK, INK3)
+        z = self.k
+        head = g['head']
+        marks = (11 * z if pend else 0) + (12 * z if ro else 0)
+        p.setFont(self.f_addr)
+        p.setPen(QtGui.QColor(ink3))
+        fm = QtGui.QFontMetrics(self.f_addr)
+        text = fm.elidedText(self.where(w), Qt.ElideRight, max(10, int(head.width() - marks)))
+        p.drawText(head, Qt.AlignLeft | Qt.AlignVCenter, text)
+        x = head.left() + fm.horizontalAdvance(text) + 5 * z
+        cy = head.center().y() + 1
+        if pend:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QtGui.QColor(self.unsent))
+            p.drawEllipse(QRectF(x, cy - 3.5 * z, 7 * z, 7 * z))
+            x += 11 * z
+        if ro:
+            p.setPen(QtGui.QPen(QtGui.QColor(INK2), 1.2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(x + 0.5, cy - 1 * z, 8 * z, 6 * z))
+            p.drawArc(QRectF(x + 1.5 * z, cy - 6 * z, 6 * z, 7 * z), 0, 180 * 16)
+        value = g['value']
+        text = w.fmt(raw) if shown else '—'
+        p.setFont(self.f_val)
+        p.setPen(QtGui.QColor(ink3 if not shown else (ink3 if dark else DIM_TEXT) if not known else ink))
+        p.drawText(value, Qt.AlignRight | Qt.AlignVCenter, text)
+        if not ro:
+            tw = QtGui.QFontMetrics(self.f_val).horizontalAdvance(text)
+            p.setPen(QtGui.QPen(QtGui.QColor(self.unsent if pend else '#BDB8AC'), 1, Qt.DashLine))
+            p.drawLine(value.right() - tw, value.bottom(), value.right(), value.bottom())
+        name = g['name']
+        if self.shows_actions(j):
+            name = QRect(name.left(), name.top(), max(4, g['read'].left() - 4 - name.left()), name.height())
+            self._paint_actions(p, g, j, online, online and not ro and shown, pend, dark)
+        p.setFont(self.f_name)
+        p.setPen(QtGui.QColor(ink))
+        fmn = QtGui.QFontMetrics(self.f_name)
+        p.drawText(name, Qt.AlignLeft | Qt.AlignVCenter, fmn.elidedText(w.name, Qt.ElideRight, name.width()))
+        for kbit, br in g['bits']:
+            a, b = w.bits[kbit]
+            i = s.profile.index(a)
+            v = s.val[k][i]
+            rf = QRectF(br)
+            if v is None:
+                p.setPen(QtGui.QPen(QtGui.QColor(UNKNOWN_EDGE), 1))
+                p.setBrush(QtGui.QColor(UNKNOWN))
+                rf = rf.adjusted(0.5, 0.5, -0.5, -0.5)
+            else:
+                on = (v >> b) & 1
+                p.setPen(Qt.NoPen)
+                if (s.unconfirmed_mask(k, i) >> b) & 1:
+                    p.setBrush(QtGui.QColor(DIM_ON if on else DIM_ZERO))
+                else:
+                    p.setBrush(QtGui.QColor(ACCENT if on else ZERO))
+            p.drawRoundedRect(rf, 2 * z, 2 * z)
+            if self.hover == (j, kbit):
+                p.setPen(QtGui.QPen(QtGui.QColor(INK), 1.2))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(QRectF(br).adjusted(-1.5, -1.5, 1.5, 1.5), 3 * z, 3 * z)
+
+    # -- interaction
+    def hit(self, pos):
+        for j, g in enumerate(self.geo):
+            if g['rect'].contains(pos):
+                if self.shows_actions(j):
+                    for part in ('read', 'write'):
+                        if g[part].contains(pos):
+                            return j, part, None
+                for kbit, br in g['bits']:
+                    if br.adjusted(-1, -3, 1, 3).contains(pos):
+                        return j, 'bit', kbit
+                if g['value'].adjusted(-6, -2, 2, 3).contains(pos):
+                    return j, 'value', None
+                return j, 'tile', None
+        return None, None, None
+
+    def _show_selection(self):
+        chosen = sorted(self._chosen())
+        if chosen:
+            self.ensure_visible(chosen[0])
+
+    def show_var_of(self, i):
+        """Scroll to the first variable that uses register i."""
+        a = self.s.reg(i).addr
+        j = next((j for j, w in enumerate(self.vars) if any(x == a for x, _b in w.bits)), None)
+        if j is not None:
+            self.ensure_visible(j)
+        return j
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            return
+        j, part, kbit = self.hit(e.pos())
+        s = self.s
+        self.setFocus()
+        mods = e.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier)
+        if mods:
+            chosen = self._chosen() if mods & Qt.ControlModifier else set()
+            if j is not None and mods & Qt.ShiftModifier:
+                lo, hi = sorted((self.anchor, j))
+                s.select_vars([self.vars[x] for x in sorted(chosen | set(range(lo, hi + 1)))])
+            elif j is not None:
+                # Ctrl+click keeps the click order: Join puts the first one clicked most significant.
+                order = [x for x in self._ordered() if x in chosen]
+                order = [x for x in order if x != j] if j in order else order + [j]
+                if order:
+                    s.select_vars([self.vars[x] for x in order])
+                self.anchor = j
+            self.band_from, self.band_base = e.pos(), sorted(self._chosen())
+            return
+        if j is None:
+            self.band_from, self.band_base = e.pos(), []
+            return
+        w = self.vars[j]
+        self.anchor = j
+        s.select_var(w)
+        if part in ('read', 'write'):
+            if s.online(s.chip) and (part == 'read' or (not s.var_ro(w) and s.watch_shown(w))):
+                self.run(s.read_var if part == 'read' else s.write_var, w)
+            return
+        if part == 'bit':
+            a, b = w.bits[kbit]
+            i = s.profile.index(a)
+            if not s.reg(i).ro:
+                self.run(s.toggle_bit, i, b)
+        elif part == 'value' and not s.var_ro(w):
+            self.open_editor(j)
+
+    def mouseDoubleClickEvent(self, e):
+        j, part, _b = self.hit(e.pos())
+        if j is not None and part == 'tile':
+            self.detailsRequested.emit()
+
+    def mouseReleaseEvent(self, e):
+        if self.band.isVisible():
+            self.band.hide()
+            hits = self.band_hits or []
+            self.band_hits = None
+            if hits:
+                self.s.select_vars([self.vars[j] for j in hits])
+                self.anchor = hits[0]
+            self.update()
+        self.band_from = None
+        self.band_hits = None
+
+    def contextMenuEvent(self, e):
+        j, _part, _b = self.hit(e.pos())
+        self.setFocus()
+        self.varMenu.emit(-1 if j is None else j, e.globalPos())
+
+    def tip(self, pos):
+        j, part, kbit = self.hit(pos)
+        if j is None:
+            return ''
+        s, w = self.s, self.vars[j]
+        k = s.chip
+        if part == 'read':
+            return 'Read %s from the chip (R)' % w.name
+        if part == 'write':
+            return '%s is read-only' % w.name if s.var_ro(w) else 'Write %s (W)%s' % (
+                w.name, ' · unsent change' if s.var_pending(w, k) else '')
+        if part == 'bit':
+            a, b = w.bits[kbit]
+            v = s.val[k][s.profile.index(a)]
+            return '%s bit %d = A%d bit %d%s' % (w.name, kbit, a, b, '' if v is None else ' = %d' % ((v >> b) & 1))
+        text = '%s · %s' % (w.name, w.range_text())
+        if not s.watch_shown(w, k):
+            text += ' · not read yet'
+        else:
+            raw = s.watch_raw(w, k)
+            text += ' · %s · 0x%X' % (w.fmt(raw), raw)
+        if s.var_dim(w, k):
+            text += '\nPale bits are not confirmed (last known or never read) · Read to check'
+        if part == 'value' and not s.var_ro(w):
+            text += '\nClick to type a value · + / − step it'
+        return text
+
+    def keyPressEvent(self, e):
+        s = self.s
+        if not self.geo:
+            return QtWidgets.QWidget.keyPressEvent(self, e)
+        chosen = sorted(self._chosen())
+        j = chosen[0] if chosen else 0
+        key = e.key()
+        if e.matches(QtGui.QKeySequence.SelectAll):
+            s.select_vars(self.vars)
+            return
+        if key == Qt.Key_Escape and s.sel[0] == 'vars':
+            s.select_var(self.vars[j])
+            return
+        if key in (Qt.Key_Left, Qt.Key_Right):
+            j = max(0, min(len(self.geo) - 1, j + (1 if key == Qt.Key_Right else -1)))
+            s.select_var(self.vars[j])
+        elif key in (Qt.Key_Up, Qt.Key_Down):
+            here = self.geo[j]['rect']
+            want = here.top() + (self.tile_h + self.gap) * (1 if key == Qt.Key_Down else -1)
+            row = [(abs(g['rect'].center().x() - here.center().x()), x) for x, g in enumerate(self.geo)
+                   if g['rect'].top() == want]
+            if row:
+                j = min(row)[1]
+                s.select_var(self.vars[j])
+        elif key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_F2) and not s.var_ro(self.vars[j]):
+            self.open_editor(j)
+            return
+        elif key in (Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Minus) and chosen and not s.var_ro(self.vars[j]):
+            self.run(s.step_var, self.vars[j], -1 if key == Qt.Key_Minus else 1)
+            return
+        elif key in (Qt.Key_R, Qt.Key_W) and not e.modifiers() and chosen:
+            self.run(s.read_selected if key == Qt.Key_R else s.write_selected)
+            return
+        else:
+            return QtWidgets.QWidget.keyPressEvent(self, e)
+        self.ensure_visible(j)
+
+    def open_editor(self, j):
+        g = self.geo[j]
+        w = self.vars[j]
+        r = g['value'].adjusted(-6, -2, 3, 3)
+        min_w = int(64 * self.k)
+        if r.width() < min_w:
+            r.setLeft(r.right() - min_w)
+        self.edit_i = j
+        set_prop(self.editor, 'bad', False)
+        self.editor.setGeometry(r)
+        self.editor.setText(w.fmt(self.s.watch_raw(w)) if self.s.watch_known(w) else '')
+        self.editor.show()
+        self.editor.raise_()
+        self.editor.setFocus()
+        self.editor.selectAll()
+
+    def _wheel(self, direction, times):
+        """One wheel step on a variable: its step (and wrap) from the profile."""
+        from spi_model import parse_watch_value
+        j, s = self.edit_i, self.s
+        if j >= len(self.vars):
+            return
+        w = self.vars[j]
+        raw, _err = parse_watch_value(self.editor.text(), w)
+        if raw is None:
+            raw = s.watch_raw(w)
+        step, wrap = s.step_of(w)
+        raw += direction * step * times
+        raw = raw % (w.full + 1) if wrap else max(0, min(w.full, raw))
+        self.editor.setText(w.fmt(raw))
+        set_prop(self.editor, 'bad', False)
+        self.run(s.set_var, w, raw)
+
+    def _commit(self, focus_out=False):
+        j = self.edit_i
+        if j is None or self._committing or j >= len(self.vars):
+            return
+        self._committing = True
+        try:
+            err = self.run(self.s.type_var, self.vars[j], self.editor.text())
+        finally:
+            self._committing = False
+        if err and not focus_out:
+            set_prop(self.editor, 'bad', True)
+            return
+        self.close_editor()
+        if not focus_out:
+            self.setFocus()
 
 
 class BitsMap(QtWidgets.QWidget):
     """Every register of every chip side by side, one square per bit (overview)."""
     ROW, CELL, CHIP_GAP, LABEL_W, HEAD_H, JUMP = 7, 6, 16, 44, 34, 6
+    menuRequested = QtCore.pyqtSignal(int, QPoint)      # register index (-1: none), global position
 
     def __init__(self, session, parent=None):
         super().__init__(parent)
@@ -684,7 +1298,7 @@ class BitsMap(QtWidgets.QWidget):
         if not s.profile:
             return
         p = QtGui.QPainter(self)
-        sel_i = s.sel[1] if s.sel[0] == 'reg' else None
+        chosen = set(s.multi) if s.sel[0] == 'regs' else {s.sel[1]} if s.sel[0] == 'reg' else set()
         hl = set()
         if s.sel[0] == 'watch' and s.sel[1] < len(s.profile.watches):
             hl = {a for a, _b in s.profile.watches[s.sel[1]].bits}
@@ -703,8 +1317,10 @@ class BitsMap(QtWidgets.QWidget):
         regs = s.profile.registers
         for n, (i, y) in enumerate(self.rows):
             reg = regs[i]
-            if i == sel_i or reg.addr in hl:
-                p.fillRect(QRect(0, y - 1, self.width(), self.ROW), QtGui.QColor('#CCDAEC' if i == sel_i else ACCENT_SOFT))
+            if i in chosen or reg.addr in hl:
+                p.fillRect(QRect(0, y - 1, self.width(), self.ROW), QtGui.QColor('#CCDAEC' if i in chosen else ACCENT_SOFT))
+            if reg.color:
+                p.fillRect(QRect(0, y, 4, self.CELL), QtGui.QColor(reg.color))
             jump = n and reg.addr - regs[self.rows[n - 1][0]].addr > 1
             if n == 0 or jump or reg.addr % 8 == 0:
                 p.setFont(self.f_lab)
@@ -751,6 +1367,10 @@ class BitsMap(QtWidgets.QWidget):
         i = self.row_at(e.pos())
         if i is not None:
             self.s.select_reg(i)
+
+    def contextMenuEvent(self, e):
+        i = self.row_at(e.pos())
+        self.menuRequested.emit(-1 if i is None else i, e.globalPos())
 
     def event(self, e):
         if e.type() == QtCore.QEvent.ToolTip:

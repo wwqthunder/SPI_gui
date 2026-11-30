@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import time
+import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -31,7 +32,7 @@ def main():
         prepare_fonts(app)
         app.setStyleSheet(SpiControl.QSS)
         errors = []
-        sys.excepthook = lambda t, v, tb: errors.append(str(v))
+        sys.excepthook = lambda t, v, tb: (errors.append(str(v)), traceback.print_exception(t, v, tb))
         QtWidgets.QMessageBox.critical = staticmethod(lambda *a: errors.append(a[-1]))
         win = SpiControl.MainWindow()
         win.s.load(m.Profile('soak', chips=[m.Chip('SS0'), m.Chip('SS1', ss=1)],
@@ -77,7 +78,7 @@ def main():
                 assert win.s.pending_count() == 0
                 if n % 25 == 24:
                     if args.groups:
-                        win.rail.pick_btn.click()
+                        win.pick_btn.click()
                         win.s.pick_bit(1, 4)
                         win.pick_panel.close_btn.click()
                         assert win.s.pick is None
@@ -92,6 +93,7 @@ def main():
             assert final_widgets <= initial_widgets + 10, (initial_widgets, final_widgets)
             assert len(win.findChildren(QtCore.QThread)) == 1
         finally:
+            win.s.dirty = False         # the groups made it "changed"; offscreen Qt cannot show the save question
             win.close()
             wait()
             assert win._closed and not win.runner.thread.isRunning()

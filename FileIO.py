@@ -26,7 +26,7 @@ def load(path):
         data[col] = data[col].apply(lambda x: str(x) if is_int(x) else "")
     for col in ["VolMax", "VolMin", "VolR", "VolW"]:
         data[col] = data[col].apply(lambda x: str(x) if is_float(x) else "")
-    data.reset_index(drop=True, inplace=True)
+    data = data.reset_index(drop=True)
     return data, shortcut
 
 

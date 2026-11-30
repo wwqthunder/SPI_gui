@@ -69,7 +69,9 @@ class ImportTests(unittest.TestCase):
         names = [w.name for w in p.watches]
         self.assertIn('div_ratio_spi', names)
         self.assertIn('FCW_IN', names)
-        self.assertIn('PLL_LF_overide', p.skipped)
+        lf = p.watches[names.index('PLL_LF_overide')]                    # its <0> is typed PLL_F_overide<0>
+        self.assertEqual(lf.range_text(), 'A21[3:0], A20[4:2]')
+        self.assertNotIn('dtc_n_readout', p.skipped)
         s = session_for(p, values)
         w = p.watches[names.index('div_ratio_spi')]
         self.assertEqual(s.watch_raw(w), 292)

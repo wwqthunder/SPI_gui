@@ -1,0 +1,37 @@
+[project]
+name = "spicontrol"
+version = "1.4.0.dev0"
+description = "SPI Control: a register GUI for Okada Lab SPI chips over the NI USB-8452 or a Raspberry Pi Pico W"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = [
+    "PyQt5>=5.15",
+    "pandas>=1.3",          # old CSV / Excel register tables (FileIO)
+    "openpyxl>=3.0",        # .xlsx / .xlsm tables
+    "xlrd>=2.0",            # .xls tables
+]
+
+[project.gui-scripts]
+spicontrol = "SpiControl:main"
+
+[project.urls]
+Repository = "https://github.com/wwqthunder/SPI_gui"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# The repository is a flat folder of modules; ship only SPI Control's own.
+[tool.hatch.build.targets.wheel]
+only-include = [
+    "SpiControl.py", "spi_model.py", "spi_links.py", "spi_panels.py", "spi_widgets.py", "spi_worker.py",
+    "spi_protocol.py", "ni845x_if.py", "TCPclient.py", "FileIO.py", "updater.py",
+    "tokyotech.ico",        # the window icon, next to the modules
+]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "SpiControl.py", "spi_model.py", "spi_links.py", "spi_panels.py", "spi_widgets.py", "spi_worker.py",
+    "spi_protocol.py", "ni845x_if.py", "TCPclient.py", "FileIO.py", "updater.py",
+    "tokyotech.ico", "README.md", "pyproject.toml",
+]

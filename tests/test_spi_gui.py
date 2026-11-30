@@ -111,8 +111,7 @@ class GuiSmoke(unittest.TestCase):
         win, s = self.win, self.win.s
         names = [w.name for w in s.profile.watches]
         wi = names.index('div_ratio_spi')
-        item = win.rail.tree.topLevelItem(wi)
-        win.rail.tree.itemClicked.emit(item, 0)
+        s.select_watch(wi)
         pump()
         self.assertIs(win.insp_stack.currentWidget(), win.watch_insp)
         win.watch_insp.edit.setText('300')
@@ -164,6 +163,7 @@ class GuiSmoke(unittest.TestCase):
         self.assertEqual(win.write_btn.text(), 'Write 336 registers')      # A17–A19 have no value in the file
         i31 = s.profile.index(31)
         s.select_reg(i31)
+        win.show_details()
         pump()
         self.assertTrue(win.reg_insp.scaled.isVisible())
         self.assertEqual(len(win.reg_insp.chip_rows), 4)

@@ -1,4 +1,7 @@
 """Side panels of the register-array GUI: profile rail, inspectors, bit picking and links."""
+import os
+import re
+
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import Qt
 
@@ -73,140 +76,384 @@ def clear_layout(lay):
             clear_layout(item.layout())
 
 
-# ---------------------------------------------------------------- left rail
+# ---------------------------------------------------------------- right panel: lists and details
 
-class Rail(QtWidgets.QWidget):
-    def __init__(self, session, win):
+def profile_summary(session):
+    """Protocol, chips, registers and names of the profile (the profile button's tooltip)."""
+    s, p = session, session.profile
+    chips = []
+    for chip in p.chips:
+        link = s.links.get(chip.link)
+        name = link.name if link else chip.link
+        if chips and chips[-1][0] == name:
+            chips[-1][1].append(chip.label)
+        else:
+            chips.append((name, [chip.label]))
+    nf = sum(len(r.fields) for r in p.registers)
+    named = sum(1 for r in p.registers if r.name)
+    lines = ['Classic, chip select' if p.protocol == m.CLASSIC else 'Chip address (CA)']
+    lines += ['%s → %s' % (' '.join(c), n) for n, c in chips]
+    lines += m.register_summary(p.registers)
+    lines.append('%d field names%s' % (nf, ', %d register names' % named if named else '') if nf or named
+                 else 'No names yet: name registers as you learn them')
+    return '\n'.join(lines)
+
+
+class Library(QtWidgets.QWidget):
+    """The right panel: groups with their presets, lookup tables, and Details (the inspector of
+    whatever is selected).  Watches are tiles of the Variables view, so they have no list here.
+
+    Pages only change when asked to (a tab, double-click, Details), except that a new group or
+    table selection shows its page and Edit layout / bit picking show Details."""
+    PAGES = (('groups', 'Groups'), ('tables', 'Tables'), ('details', 'Details'))
+
+    def __init__(self, session, win, group_insp, lookup_insp, details):
         super().__init__()
-        self.setObjectName('Rail')
-        self.s = session
-        self.win = win
+        self.setObjectName('Inspector')
+        self.s, self.win = session, win
+        self.group_insp, self.lookup_insp = group_insp, lookup_insp
+        self.cur = ('all', None)            # tree item shown: ('all', None), ('group', gi) or ('preset', n)
+        self._filling = False
+        self._loaded = None
+        self.read_buttons = []
+        self.write_all_btn_row = None
         lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(14, 16, 14, 16)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        bar = QtWidgets.QWidget()
+        bar.setObjectName('TabBar')
+        bar.setAttribute(Qt.WA_StyledBackground, True)
+        bl = QtWidgets.QHBoxLayout(bar)
+        bl.setContentsMargins(10, 0, 10, 0)
+        bl.setSpacing(2)
+        self.tabs = {}
+        tab_group = QtWidgets.QButtonGroup(self)
+        for key, text in self.PAGES:
+            b = QtWidgets.QPushButton(text)
+            b.setProperty('tab', True)
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, key=key: self.show_page(key))
+            tab_group.addButton(b)
+            bl.addWidget(b)
+            self.tabs[key] = b
+        bl.addStretch(1)
+        lay.addWidget(bar)
+        self.stack = QtWidgets.QStackedWidget()
+        lay.addWidget(self.stack, 1)
+        self.pages = {}
+        for key, page in (('groups', self._groups_page()), ('tables', self._tables_page()), ('details', details)):
+            self.pages[key] = page
+            self.stack.addWidget(page)
+        self.show_page('groups')
+
+    # -- pages
+    @staticmethod
+    def _page():
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(8)
+        return page, lay
 
-        lay.addWidget(hbox(label('PROFILE', 'Eyebrow'), None, label('all you define', 'Muted')))
-        card = QtWidgets.QFrame()
-        card.setObjectName('Card')
-        cl = QtWidgets.QVBoxLayout(card)
-        cl.setContentsMargins(12, 10, 12, 10)
-        cl.setSpacing(2)
-        self.pf = {}
-        for key, title, mono_pt in (('proto', 'Protocol', None), ('chips', 'Chips and links', 8.5),
-                                    ('regs', 'Registers', 8.5), ('names', 'Names', None)):
-            cl.addWidget(label(title, 'Muted'))
-            self.pf[key] = label('', wrap=True, mono_pt=mono_pt)
-            cl.addWidget(self.pf[key])
-            cl.addSpacing(4)
-        lay.addWidget(card)
-        lay.addSpacing(10)
-
-        self.w_title = label('WATCHES', 'Eyebrow')
-        self.pick_btn = button('+ Pick bits', self.s.toggle_pick, checkable=True,
-                               tip='Enter bit picking; click again or press Esc to exit')
-        lay.addWidget(hbox(self.w_title, None, self.pick_btn))
-        self.w_note = label('', 'Muted', wrap=True)
-        lay.addWidget(self.w_note)
+    def _groups_page(self):
+        page, lay = self._page()
+        lay.addWidget(hbox(label('GROUPS AND PRESETS', 'Eyebrow'), None,
+                           button('+ Group', self.win.new_group, tip='A group of registers, or some of their bits '
+                                  '(or select tiles and press Ctrl+G)')))
         self.tree = QtWidgets.QTreeWidget()
-        self.tree.setColumnCount(2)
         self.tree.setHeaderHidden(True)
-        self.tree.setRootIsDecorated(False)
-        self.tree.setUniformRowHeights(True)
-        self.tree.setFont(mono(8.5))
+        self.tree.setColumnCount(2)
         self.tree.header().setStretchLastSection(False)
         self.tree.header().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
         self.tree.header().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
-        self.tree.itemClicked.connect(lambda item, _col: self.s.select_watch(self.tree.indexOfTopLevelItem(item)))
-        lay.addWidget(self.tree, 3)
-        lay.addSpacing(10)
+        self.tree.setIndentation(16)
+        self.tree.setUniformRowHeights(True)
+        self.tree.currentItemChanged.connect(lambda item, _old: self._picked(item))
+        self.tree.itemDoubleClicked.connect(lambda item, _col: self._activated(item))
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu)
+        lay.addWidget(self.tree, 2)
 
-        lay.addWidget(hbox(label('REGISTER GROUPS', 'Eyebrow'), None,
-                           button('+ Range', win.new_group, tip='Batch read/write whole registers by address')))
-        self.groups = QtWidgets.QListWidget()
-        self.groups.setMinimumHeight(70)
-        self.groups.setMaximumHeight(140)
-        self.groups.itemClicked.connect(lambda item: self.s.select_group(self.groups.row(item)))
-        self.groups.itemDoubleClicked.connect(lambda _item: win.edit_group())
-        lay.addWidget(self.groups, 1)
-        lay.addWidget(label('Inclusive ranges, e.g. A1-A16, A20.', 'Muted', wrap=True))
-        lay.addSpacing(10)
+        self.all_panel = QtWidgets.QWidget()
+        al = QtWidgets.QVBoxLayout(self.all_panel)
+        al.setContentsMargins(0, 4, 0, 0)
+        al.setSpacing(8)
+        al.addWidget(label('ALL REGISTERS', 'Eyebrow'))
+        al.addWidget(label('Every register of every chip. Its presets hold every known value, like the old '
+                           'InfoSave sheets; a group\'s presets hold only its bits.', 'Muted', wrap=True))
+        self.read_all_btn = button('Read all', lambda: self.win.run(self.s.read_all))
+        self.write_all_btn = button('Write pending', lambda: self.win.run(self.s.write_all))
+        al.addWidget(hbox(self.read_all_btn, self.write_all_btn, None))
+        lay.addWidget(self.all_panel)
+        lay.addWidget(self.group_insp, 3)
 
-        lay.addWidget(label('SNAPSHOTS', 'Eyebrow'))
-        self.snaps = QtWidgets.QListWidget()
-        self.snaps.setMaximumHeight(110)
-        self.snaps.itemDoubleClicked.connect(lambda _item: self.restore())
-        lay.addWidget(self.snaps, 1)
-        lay.addWidget(hbox(button('Save snapshot', lambda: self.s.take_snapshot()),
-                           button('Restore', self.restore, tip='Load the selected snapshot as unsent changes')))
+        self.preset_panel = QtWidgets.QWidget()
+        pl = QtWidgets.QVBoxLayout(self.preset_panel)
+        pl.setContentsMargins(0, 4, 0, 0)
+        pl.setSpacing(8)
+        pl.addWidget(label('PRESET', 'Eyebrow'))
+        self.p_name = QtWidgets.QLineEdit()
+        self.p_name.setFont(mono(12, True))
+        self.p_name.setToolTip('Preset name · type to rename')
+        self.p_name.editingFinished.connect(self._rename)
+        pl.addWidget(self.p_name)
+        self.p_info = label('', 'Muted', wrap=True)
+        pl.addWidget(self.p_info)
+        self.p_diff = label('', wrap=True)
+        pl.addWidget(self.p_diff)
+        self.p_load = button('Load', lambda: self._on_preset(self.win.apply_preset),
+                             tip='Load as unsent changes (double-click)')
+        self.p_write = button('Load and write', lambda: self._on_preset(lambda n: self.win.apply_preset(n, write=True)),
+                              primary=True, tip='Load, then write every register it holds')
+        pl.addWidget(hbox(self.p_load, self.p_write, None))
+        self.p_update = button('Save array values', lambda: self._on_preset(
+            lambda n: self.win.run(self.s.update_preset, n)), tip='Replace the preset\'s values by the values now in '
+            'the array (only its registers, or its group\'s bits)')
+        pl.addWidget(hbox(self.p_update, None, button('Export…', lambda: self._on_preset(self.win.export_settings_dialog),
+                                                      tip='Save as a name, value settings file')))
+        pl.addWidget(hbox(None, button('Delete…', lambda: self._on_preset(self.win._delete_preset), danger=True)))
+        pl.addWidget(label('To change a preset: load it, change the values in the array, then Save array values. '
+                           'Only its bits change when it is loaded, so a group\'s preset switches that group alone.',
+                           'Muted', wrap=True))
+        pl.addStretch(1)
+        lay.addWidget(self.preset_panel, 3)
 
-    def restore(self):
-        row = self.snaps.currentRow()
-        if row >= 0:
-            self.s.restore_snapshot(row)
+        self.save_title = label('', 'Muted', wrap=True)
+        lay.addWidget(self.save_title)
+        self.save_name = QtWidgets.QLineEdit()
+        self.save_name.setPlaceholderText('name · empty: date and time')
+        self.save_name.returnPressed.connect(self._save)
+        self.save_btn = button('Save preset', self._save, primary=True)
+        self.save_row = hbox(self.save_name, self.save_btn)
+        lay.addWidget(self.save_row)
+        return page
 
+    def _tables_page(self):
+        page, lay = self._page()
+        lay.addWidget(hbox(label('LOOKUP TABLES', 'Eyebrow'), None,
+                           button('+ Table', self.win.add_lookup, tip='A CSV table whose rows set several variables at once')))
+        self.lookups = QtWidgets.QListWidget()
+        self.lookups.setMaximumHeight(110)
+        self.lookups.itemClicked.connect(lambda item: self.s.select_lookup(self.lookups.row(item)))
+        self.lookups.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.lookups.customContextMenuRequested.connect(self._lookup_menu)
+        lay.addWidget(self.lookups)
+        self.table_hint = label('A table (a phase table, a LUT) whose rows set several variables at once. '
+                                '+ Table loads a CSV with a header row.', 'Muted', wrap=True)
+        lay.addWidget(self.table_hint)
+        lay.addWidget(self.lookup_insp, 1)
+        return page
+
+    def show_page(self, key):
+        self.stack.setCurrentWidget(self.pages[key])
+        self.tabs[key].setChecked(True)
+
+    def page(self):
+        return next(k for k, w in self.pages.items() if w is self.stack.currentWidget())
+
+    # -- the groups and presets tree
+    def _picked(self, item):
+        if self._filling or item is None:
+            return
+        self.cur = item.data(0, Qt.UserRole)
+        kind, n = self.cur
+        p = self.s.profile
+        if kind == 'group':
+            self.s.select_group(n)                      # its bits are ringed on the tiles
+        elif kind == 'preset':
+            gi = next((g for g, grp in enumerate(p.groups) if grp.name == p.presets[n].scope), None)
+            if gi is not None:
+                self.s.select_group(gi)
+        self.refresh(set())
+
+    def _activated(self, item):
+        kind, n = item.data(0, Qt.UserRole)
+        if kind == 'preset':
+            self.win.apply_preset(n)
+        elif kind == 'group':
+            self.win.edit_group()
+
+    def _tree_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        self.tree.setCurrentItem(item)
+        kind, n = item.data(0, Qt.UserRole)
+        menu = (self.win.group_menu(n) if kind == 'group' else self.win.preset_menu(n) if kind == 'preset'
+                else None)
+        self.win.show_menu(menu, self.tree.viewport().mapToGlobal(pos))
+
+    def _on_preset(self, fn):
+        if self.cur[0] == 'preset' and self.cur[1] < len(self.s.profile.presets):
+            fn(self.cur[1])
+
+    def _rename(self):
+        if self.cur[0] == 'preset' and self.cur[1] < len(self.s.profile.presets):
+            set_prop(self.p_name, 'bad', bool(self.win.run(self.s.rename_preset, self.cur[1], self.p_name.text())))
+
+    def _save(self):
+        p = self.s.profile
+        gi = self.cur[1] if self.cur[0] == 'group' else None
+        before = len(p.presets)
+        self.win.save_preset(gi, self.save_name.text())
+        if len(p.presets) > before:
+            self.save_name.clear()
+            self.cur = ('preset', len(p.presets) - 1)
+            self.refresh({'presets'})
+
+    def _fill_tree(self):
+        p = self.s.profile
+        self._filling = True
+        try:
+            self.tree.clear()
+            self.read_buttons = []
+            self.write_all_btn_row = None
+            names = {g.name for g in p.groups}
+            top = QtWidgets.QTreeWidgetItem(self.tree, ['All registers'])
+            top.setData(0, Qt.UserRole, ('all', None))
+            top.setToolTip(0, 'Every register · %d presets' % sum(1 for pr in p.presets if pr.scope not in names))
+            self._row_buttons(top, (('Read', lambda: self.win.run(self.s.read_all), 'Read every register of every chip'),
+                                    ('Write', lambda: self.win.run(self.s.write_all), 'Write every unsent change')))
+            parents = {'': top}
+            for gi, g in enumerate(p.groups):
+                item = QtWidgets.QTreeWidgetItem(self.tree, ['%s  ·  %d regs%s' % (
+                    g.name, len(g.addresses), ' (some bits)' if g.masks else '')])
+                item.setData(0, Qt.UserRole, ('group', gi))
+                item.setToolTip(0, g.range_text())
+                self._row_buttons(item, (('Read', lambda gi=gi: self.win.run(self.s.read_group, gi, False),
+                                          'Read the whole group from the current chip'),))
+                parents[g.name] = item
+            for n, pr in enumerate(p.presets):
+                parent = parents.get(pr.scope, top)
+                regs = max((len(r) for r in pr.values.values()), default=0)
+                item = QtWidgets.QTreeWidgetItem(parent, [pr.name])
+                item.setData(0, Qt.UserRole, ('preset', n))
+                item.setForeground(0, QtGui.QBrush(QtGui.QColor(ACCENT)))
+                if n == self.s.preset_loaded:
+                    font = item.font(0)
+                    font.setBold(True)
+                    item.setFont(0, font)
+                item.setToolTip(0, '%d register%s · %s%s · double-click to load' % (
+                    regs, '' if regs == 1 else 's', ', '.join(pr.values) or 'no chip',
+                    ' · its group %s is gone' % pr.scope if pr.scope and pr.scope not in names else ''))
+            it = QtWidgets.QTreeWidgetItemIterator(self.tree)
+            while it.value() is not None:           # every row as tall as one with buttons
+                it.value().setSizeHint(0, QtCore.QSize(0, self.ROW_H))
+                it.value().setSizeHint(1, QtCore.QSize(it.value().data(1, Qt.UserRole) or 0, self.ROW_H))
+                it += 1
+            self.tree.expandAll()
+        finally:
+            self._filling = False
+
+    ROW_H = 32                          # tree rows with buttons need room for them
+
+    def _row_buttons(self, item, buttons):
+        """Read (and Write) buttons at the right end of a tree row."""
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 2, 0)
+        lay.setSpacing(4)
+        lay.addStretch(1)
+        for text, slot, tip in buttons:
+            b = button(text, slot, tip=tip)
+            b.setStyleSheet('QPushButton { min-height: 0; padding: 0 10px; }')
+            b.setFixedHeight(24)
+            b.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
+            lay.addWidget(b)
+            if text == 'Read':
+                self.read_buttons.append(b)
+            else:
+                self.write_all_btn_row = b
+        self.tree.setItemWidget(item, 1, box)
+        item.setData(1, Qt.UserRole, box.sizeHint().width() + 8)    # its buttons + the row's padding
+
+    def _item(self, cur):
+        it = QtWidgets.QTreeWidgetItemIterator(self.tree)
+        while it.value() is not None:
+            if it.value().data(0, Qt.UserRole) == cur:
+                return it.value()
+            it += 1
+        return None
+
+    def _preset_text(self, n):
+        s, pr = self.s, self.s.profile.presets[n]
+        regs = max((len(r) for r in pr.values.values()), default=0)
+        return '%s · %d register%s on %s' % ('group ' + pr.scope if pr.scope else 'all registers', regs,
+                                             '' if regs == 1 else 's', ', '.join(pr.values) or 'no chip')
+
+    # -- refresh
     def refresh(self, kinds):
         s = self.s
         p = s.profile
-        self.pick_btn.setChecked(s.pick is not None)
-        self.pick_btn.setText('Exit picking' if s.pick is not None else '+ Pick bits')
-        if kinds & {'profile', 'groups'}:
-            self.groups.clear()
-            for g in p.groups:
-                item = QtWidgets.QListWidgetItem('%s  ·  %d regs' % (g.name, len(g.addresses)))
-                item.setToolTip(g.range_text())
-                self.groups.addItem(item)
-        if s.sel[0] == 'group':
-            self.groups.setCurrentRow(s.sel[1])
+        kind, n = s.sel
+        if kinds & {'profile', 'groups', 'presets'} or (kinds & {'values'} and self._loaded != s.preset_loaded):
+            self._loaded = s.preset_loaded
+            self._fill_tree()
+        # keep what is shown valid, and follow a group selected elsewhere (Ctrl+G, the dialog)
+        ck, cn = self.cur
+        if (ck == 'group' and cn >= len(p.groups)) or (ck == 'preset' and cn >= len(p.presets)) or 'profile' in kinds:
+            self.cur = ('all', None)
+        if kind == 'group' and n < len(p.groups) and 'select' in kinds:
+            in_group = self.cur[0] == 'preset' and p.presets[self.cur[1]].scope == p.groups[n].name
+            if not in_group:
+                self.cur = ('group', n)
+        item = self._item(self.cur)
+        if item is not None and self.tree.currentItem() is not item:
+            self._filling = True
+            self.tree.setCurrentItem(item)
+            self._filling = False
+        ck, cn = self.cur
+        self.all_panel.setVisible(ck == 'all')
+        self.group_insp.setVisible(ck == 'group')
+        self.preset_panel.setVisible(ck == 'preset')
+        self.save_row.setVisible(ck != 'preset')
+        self.save_title.setVisible(ck != 'preset')
+        if ck == 'group':
+            self.group_insp.show_group(cn)
+            self.save_title.setText('New preset of group %s: keeps only its bits.' % p.groups[cn].name)
         else:
-            self.groups.clearSelection()
-        if kinds & {'profile', 'links', 'names', 'layout'}:
-            self.pf['proto'].setText('Classic, chip select' if p.protocol == m.CLASSIC else 'Chip address (CA)')
-            groups = []
-            for chip in p.chips:
-                link = s.links.get(chip.link)
-                name = link.name if link else chip.link
-                if groups and groups[-1][0] == name:
-                    groups[-1][1].append(chip.label)
-                else:
-                    groups.append((name, [chip.label]))
-            self.pf['chips'].setText('\n'.join('%s → %s' % (' '.join(c), n) for n, c in groups))
-            self.pf['regs'].setText('\n'.join(m.register_summary(p.registers)))
-            nf = sum(len(r.fields) for r in p.registers)
-            named = sum(1 for r in p.registers if r.name)
-            self.pf['names'].setText('%d field names%s' % (nf, ', %d register names' % named if named else '')
-                                     if nf or named else 'none yet — name registers as you learn them')
-        if kinds & {'profile', 'watches'}:
-            self.tree.clear()
-            for w in p.watches:
-                QtWidgets.QTreeWidgetItem(self.tree, [w.name + w.width_label(), ''])
-            n_auto = sum(1 for w in p.watches if w.src == 'names')
-            if n_auto:
-                note = '%d found in field names like FLL_KP<0>…<3>.' % n_auto
-                if p.skipped:
-                    note += ' %d more names share a field with other signals or have gaps; pick those by hand.' % len(p.skipped)
-                self.w_note.setToolTip('Not detected: ' + ', '.join(p.skipped) if p.skipped else '')
-            elif p.watches:
-                note = 'Picked by hand. Name bits like NAME<0>, NAME<1> and buses are found automatically.'
+            self.save_title.setText('New preset of all registers: keeps every known value.')
+        online = any(s.online(k) for k in range(len(p.chips)))
+        for b in self.read_buttons:
+            b.setEnabled(online)
+        if self.write_all_btn_row is not None:
+            self.write_all_btn_row.setEnabled(s.pending_count(online_only=True) > 0)
+        self.read_all_btn.setEnabled(online)
+        self.write_all_btn.setEnabled(s.pending_count(online_only=True) > 0)
+        if ck == 'preset':
+            set_idle(self.p_name, p.presets[cn].name)
+            self.p_info.setText(self._preset_text(cn) + (' · loaded last' if cn == s.preset_loaded else ''))
+            self.p_write.setEnabled(online)
+            diff = s.preset_diff(cn)
+            if diff:
+                where = ', '.join('%sA%d' % (lab + ' ' if len(p.chips) > 1 else '', a) for lab, a in diff[:8])
+                self.p_diff.setText('%d register%s in the array differ from it: %s%s' % (
+                    len(diff), '' if len(diff) == 1 else 's', where, ' …' if len(diff) > 8 else ''))
+                self.p_diff.setStyleSheet('color:%s;' % ORANGE_TEXT)
             else:
-                note = 'None yet. A watch joins bits from any registers into one value.'
-            self.w_note.setText(note)
-            self.w_title.setText('WATCHES · %d' % len(p.watches) if p.watches else 'WATCHES')
-        if kinds & {'profile', 'watches', 'values', 'chip', 'select'}:
-            for n, w in enumerate(p.watches):
-                item = self.tree.topLevelItem(n)
-                if item is not None:
-                    known, shown = s.watch_known(w), s.watch_shown(w)
-                    item.setText(1, w.fmt(s.watch_raw(w)) if shown else '—')
-                    item.setForeground(1, QtGui.QBrush(QtGui.QColor(INK if known else DIM_TEXT)))
-                    item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
-            if s.sel[0] == 'watch' and s.sel[1] < self.tree.topLevelItemCount():
-                self.tree.setCurrentItem(self.tree.topLevelItem(s.sel[1]))
-            else:
-                self.tree.clearSelection()
-        if kinds & {'profile', 'snapshots'}:
-            self.snaps.clear()
-            for snap in s.snapshots:
-                self.snaps.addItem(snap['name'])
+                self.p_diff.setText('The array holds exactly these values.')
+                self.p_diff.setStyleSheet('color:#166534;')
+            set_prop(self.p_update, 'primary', bool(diff))
+        if kinds & {'profile', 'lookups'}:
+            self.lookups.clear()
+            for lu in p.lookups:
+                item = QtWidgets.QListWidgetItem('%s  ·  %d rows' % (lu.name, len(lu.rows)))
+                item.setToolTip('%d columns, %d go to variables' % (len(lu.columns), len(lu.targets)))
+                self.lookups.addItem(item)
+        table = kind == 'lookup' and n < len(p.lookups)
+        if table:
+            self.lookups.setCurrentRow(n)
+        else:
+            self.lookups.clearSelection()
+        self.lookup_insp.setVisible(table)
+        self.table_hint.setVisible(not table)
+
+    # -- right-click on a table
+    def _lookup_menu(self, pos):
+        item = self.lookups.itemAt(pos)
+        if item is not None:
+            self.win.show_menu(self.win.lookup_menu(self.lookups.row(item)), self.lookups.viewport().mapToGlobal(pos))
 
 
 # ---------------------------------------------------------------- register inspector
@@ -538,11 +785,15 @@ class RegisterInspector(QtWidgets.QWidget):
 # ---------------------------------------------------------------- watch inspector
 
 class WatchInspector(QtWidgets.QWidget):
+    """One variable: a watch, or a field / register tile of the variable view."""
+    sweepRequested = QtCore.pyqtSignal(object)      # the variable to sweep
+
     def __init__(self, session, run):
         super().__init__()
         self.s = session
         self.run = run
-        self.wi = None
+        self.wi = None                  # index of a watch, or None for a variable-view tile
+        self.w = None
         self.key = None
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -555,8 +806,8 @@ class WatchInspector(QtWidgets.QWidget):
         lay.addWidget(hbox(self.name, self.range, None))
         self.big = label('')
         self.big.setFont(mono(22))
-        self.read_btn = button('Read', lambda: self.run(self.s.read_watch, self.wi))
-        self.write_btn = button('Write', lambda: self.run(self.s.write_watch, self.wi), primary=True)
+        self.read_btn = button('Read', lambda: self.run(self.s.read_var, self._w()))
+        self.write_btn = button('Write', lambda: self.run(self.s.write_var, self._w()), primary=True)
         lay.addWidget(hbox(self.big, None, self.read_btn, self.write_btn))
         self.valline = label('', 'Muted', mono_pt=8.5, wrap=True, selectable=True)
         lay.addWidget(self.valline)
@@ -571,28 +822,50 @@ class WatchInspector(QtWidgets.QWidget):
         for b in (dec, inc):
             b.setFixedWidth(48)
         lay.addWidget(hbox(dec, self.edit, inc))
+        self.step = Stepper(1 << 20)
+        self.step.setToolTip('What − and + add or subtract (kept in the profile)')
+        self.step.valueChanged.connect(lambda _v: self._set_step())
+        self.wrap = Switch('Wrap at the ends')
+        self.wrap.setToolTip('Past the top start again at 0 (and the other way round)')
+        self.wrap.clicked.connect(lambda _on: self._set_step())
+        lay.addWidget(hbox(label('Step', 'Muted'), self.step, 10, self.wrap, None))
+        self.sweep_btn = button('Sweep…', lambda: self.sweepRequested.emit(self._w()),
+                                tip='Write a range of values one after another, optionally reading another variable')
+        lay.addWidget(hbox(self.sweep_btn, None))
         lay.addWidget(label('Bits · most significant first · click to toggle', 'Muted'))
         self.bits = BitStrip()
         self.bits.clicked.connect(self._bit)
         lay.addWidget(self.bits)
-        lay.addWidget(label('Range, most significant first', 'Muted'))
-        self.range_text = label('', mono_pt=9, wrap=True, selectable=True)
-        self.range_text.setStyleSheet('background:#FAF9F6; border:1px solid #DAD7CE; border-radius:6px; padding:8px 10px;')
+        self.range_title = label('Range, most significant first', 'Muted')
+        lay.addWidget(self.range_title)
+        self.range_text = QtWidgets.QLineEdit()
+        self.range_text.setFont(mono(9))
+        self.range_text.editingFinished.connect(self._set_range)
         lay.addWidget(self.range_text)
         lay.addWidget(label('Registers it writes', 'Muted'))
         self.regs_box = QtWidgets.QVBoxLayout()
         self.regs_box.setSpacing(2)
         lay.addLayout(self.regs_box)
         self.reg_rows = []
-        lay.addWidget(hbox(button('Edit bits', lambda: self.s.start_pick(edit=self.wi)), None,
-                           button('Delete watch', self._delete, danger=True)))
+        self.watch_row = hbox(button('Edit bits', lambda: self.s.start_pick(edit=self.wi)), None,
+                              button('Delete watch', self._delete, danger=True))
+        lay.addWidget(self.watch_row)
         lay.addStretch(1)
 
-    def show_watch(self, wi):
+    def _w(self):
+        """The variable shown, as it is now (a layout change can rebuild the variable-view tiles)."""
         s = self.s
-        w = s.profile.watches[wi]
-        key = (id(s.profile), wi, id(w))
-        self.wi = wi
+        if self.wi is not None:
+            return s.profile.watches[self.wi] if self.wi < len(s.profile.watches) else None
+        return (s.var_by_bits(self.w.bits) or self.w) if self.w is not None else None
+
+    def show_watch(self, wi):
+        self.show_var(self.s.profile.watches[wi], wi)
+
+    def show_var(self, w, wi=None):
+        s = self.s
+        key = (id(s.profile), wi, id(w) if wi is not None else tuple(w.bits))
+        self.wi, self.w = wi, w
         if key != self.key:
             self.key = key
             set_prop(self.edit, 'bad', False)       # an invalid entry belonged to the previous watch
@@ -607,18 +880,30 @@ class WatchInspector(QtWidgets.QWidget):
 
     def update_values(self):
         s = self.s
-        if self.wi is None or self.wi >= len(s.profile.watches):
+        w = self._w()
+        if w is None:
             return
-        w = s.profile.watches[self.wi]
         k = s.chip
         raw = s.watch_raw(w)
         known = s.watch_known(w)
         shown = known or s.watch_shown(w)
         n, frac = w.width, w.frac
         online = s.online(k)
-        pend = [i for i, _b in self.reg_rows if s.pending(k, i)]
-        self.eyebrow.setText('WATCH · %s · %s' % ('%d+%d-BIT FIXED POINT' % (n - frac, frac) if frac else '%d-BIT' % n,
-                                                 'FOUND IN FIELD NAMES' if w.src == 'names' else 'PICKED BY HAND'))
+        pend = [i for i, _b in self.reg_rows if s.pending(k, i)] if s.var_pending(w, k) else []
+        size = '%d+%d-BIT FIXED POINT' % (n - frac, frac) if frac else '%d-BIT' % n
+        if self.wi is not None:
+            self.eyebrow.setText('WATCH · %s · %s' % (size, 'FOUND IN FIELD NAMES' if w.src == 'names' else 'PICKED BY HAND'))
+        else:
+            self.eyebrow.setText('%s · %s' % ('FIELD' if w.src == 'field' else 'REGISTER', size))
+        self.watch_row.setVisible(self.wi is not None)
+        self.range_text.setReadOnly(self.wi is None)
+        self.range_title.setText('Range, most significant first%s' % (' · type to change' if self.wi is not None else ''))
+        step, wrap = s.step_of(w)
+        self.step.setMaximum(max(1, w.full))
+        self.step.setValue(step)
+        self.wrap.setChecked(wrap)
+        ro = s.var_ro(w)
+        self.sweep_btn.setEnabled(not ro)
         self.name.setText(w.name)
         self.range.setText(w.width_label())
         self.big.setText(w.fmt(raw) if shown else '—')
@@ -640,6 +925,7 @@ class WatchInspector(QtWidgets.QWidget):
         self.status.setText(text)
         self.read_btn.setEnabled(online)
         self.write_btn.setEnabled(online and bool(pend))
+        self.edit.setReadOnly(ro)
         set_idle(self.edit, w.fmt(raw) if known else '')
         items = []
         if frac == n:
@@ -660,7 +946,9 @@ class WatchInspector(QtWidgets.QWidget):
             if frac and kbit == frac:
                 items.append({'kind': 'point', 'gap': 8})
         self.bits.set_items(items, 24)
-        self.range_text.setText(w.range_text())
+        set_idle(self.range_text, w.range_text())
+        if not self.range_text.hasFocus():
+            set_prop(self.range_text, 'bad', False)
         for i, btn in self.reg_rows:
             v = s.val[k][i]
             reg = s.reg(i)
@@ -670,27 +958,40 @@ class WatchInspector(QtWidgets.QWidget):
             btn.setStyleSheet('color:%s;' % ORANGE_TEXT if s.pending(k, i) else '')
 
     def _typed(self):
-        w = self.s.profile.watches[self.wi]
+        w = self._w()
+        if w is None or self.edit.isReadOnly():
+            return
         # Retyping a last known value is a deliberate write, not a no-op.
         if self.s.watch_known(w) and self.edit.text().strip() == w.fmt(self.s.watch_raw(w)):
             return
-        err = self.run(self.s.type_watch, self.wi, self.edit.text())
+        err = self.run(self.s.type_var, w, self.edit.text())
         set_prop(self.edit, 'bad', bool(err))
 
     def _step(self, d):
-        w = self.s.profile.watches[self.wi]
-        if not self.s.watch_known(w):
-            self.s.say('Read this watch or type a complete value before stepping it.')
+        w = self._w()
+        if w is not None:
+            self.run(self.s.step_var, w, d)
+
+    def _set_step(self):
+        w = self._w()
+        if w is not None:
+            self.s.set_step(w, max(1, self.step.value()), self.wrap.isChecked())
+            self.step.setValue(self.s.step_of(w)[0])        # 0 typed or stepped to: back to 1
+
+    def _set_range(self):
+        if self.wi is None or self.range_text.isReadOnly():
             return
-        self.run(self.s.set_watch, self.wi, self.s.watch_raw(w) + d)
+        w = self._w()
+        if w is not None and self.range_text.text().strip() != w.range_text():
+            set_prop(self.range_text, 'bad', bool(self.s.set_watch_range(self.wi, self.range_text.text())))
 
     def _bit(self, n):
-        w = self.s.profile.watches[self.wi]
+        w = self._w()
         items = [x for x in self.bits.items]
         kbits = [x for x in items if x['kind'] == 'bit']
         pos = kbits.index(items[n])
         kbit = w.width - 1 - pos
-        self.run(self.s.toggle_watch_bit, self.wi, kbit)
+        self.run(self.s.toggle_var_bit, w, kbit)
 
     def _delete(self):
         w = self.s.profile.watches[self.wi]
@@ -800,11 +1101,12 @@ class RegisterGroupDialog(QtWidgets.QDialog):
         self.name = QtWidgets.QLineEdit()
         self.name.setPlaceholderText('e.g. PLL configuration')
         layout.addWidget(self.name)
-        layout.addWidget(label('Register addresses · both ends included'))
+        layout.addWidget(label('Registers, bits or names · both ends included'))
         self.range_edit = QtWidgets.QLineEdit()
-        self.range_edit.setPlaceholderText('A1-A16, A20, A25-A30')
+        self.range_edit.setPlaceholderText('A1-A16, A20[3:0], A25[4], FLL_EN')
         layout.addWidget(self.range_edit)
-        layout.addWidget(label('Use register addresses, not old table row numbers.\n'
+        layout.addWidget(label('Whole registers (A1-A8), some bits of one (A12[3], A13[4:2]) or variable, field and '
+                               'register names. Use register addresses, not old table row numbers.\n'
                                'Read/write this group on the current chip, or choose all chips.', 'Muted', wrap=True))
         self.preview = label('', wrap=True)
         layout.addWidget(self.preview)
@@ -823,8 +1125,7 @@ class RegisterGroupDialog(QtWidgets.QDialog):
 
     def _validate(self):
         try:
-            group = m.validate_group(self.s.profile, m.RegisterGroup(self.name.text().strip(),
-                                     m.parse_register_range(self.range_edit.text())))
+            group = self.s.parse_group(self.name.text(), self.range_edit.text())
         except ValueError as e:
             self.preview.setText(str(e))
             self.preview.setStyleSheet('color:#A8480A;')
@@ -850,29 +1151,44 @@ class RegisterGroupInspector(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(label('REGISTER GROUP', 'Eyebrow'))
-        self.name = label('', wrap=True, mono_pt=13)
+        self.name = QtWidgets.QLineEdit()
+        self.name.setFont(mono(12, True))
+        self.name.setToolTip('Group name · type to rename')
+        self.name.editingFinished.connect(self._rename)
         self.range_text = label('', 'Muted', wrap=True, mono_pt=9)
         lay.addWidget(self.name)
         lay.addWidget(self.range_text)
-        self.scope = QtWidgets.QCheckBox('Apply to all chips in this profile')
-        self.scope.toggled.connect(self.update_values)
+        self.scope = Switch('All chips in this profile')
+        self.scope.toggled.connect(lambda _on: self.update_values())
         lay.addWidget(self.scope)
         self.info = label('', wrap=True)
         lay.addWidget(self.info)
         self.read_btn = button('Read group', lambda: win.run(session.read_group, self.gi, self.scope.isChecked()))
         self.write_btn = button('Write group', lambda: win.run(session.write_group, self.gi, self.scope.isChecked()), primary=True)
         lay.addWidget(hbox(self.read_btn, self.write_btn))
-        lay.addWidget(label('Write sends the current value of every writable register in this group. '
-                            'Read-only and unset registers are skipped; other registers are untouched.', 'Muted', wrap=True))
+        self.ones_btn = button('All 1', lambda: win.run(session.set_group_bits, self.gi, True, self.scope.isChecked()),
+                               tip='Set every bit of the group to 1 (only the listed bits of a partly included register)')
+        self.zeros_btn = button('All 0', lambda: win.run(session.set_group_bits, self.gi, False, self.scope.isChecked()),
+                                tip='Set every bit of the group to 0')
+        lay.addWidget(hbox(self.ones_btn, self.zeros_btn, None))
+        lay.addWidget(label('Write sends the current value of every writable register in this group (whole registers, '
+                            'also for a register only partly in it). Read-only and unset registers are skipped; other '
+                            'registers are untouched.', 'Muted', wrap=True))
         self.rows = QtWidgets.QTreeWidget()
         self.rows.setHeaderLabels(['Address', 'Value', 'State'])
         self.rows.setRootIsDecorated(False)
-        self.rows.setMinimumHeight(180)
+        self.rows.setMinimumHeight(120)
         self.rows.header().setSectionResizeMode(QtWidgets.QHeaderView.ResizeToContents)
         self.rows.itemDoubleClicked.connect(lambda item, _col: session.select_reg(item.data(0, Qt.UserRole)))
         lay.addWidget(self.rows)
-        lay.addWidget(hbox(button('Edit range…', win.edit_group), None,
-                           button('Delete group', win.delete_group, danger=True)))
+        lay.addWidget(label('Change it: select tiles in the array (registers, or fields in the Variables view), '
+                            'then add or remove them.', 'Muted', wrap=True))
+        lay.addWidget(hbox(button('Add selected', lambda: win.run(session.change_group, self.gi, True),
+                                  tip='Add the tiles selected in the array to this group'),
+                           button('Remove selected', lambda: win.run(session.change_group, self.gi, False),
+                                  tip='Take the tiles selected in the array out of this group'), None,
+                           button('Edit range…', lambda: win.edit_group(self.gi))))
+        lay.addWidget(hbox(None, button('Delete group', lambda: win.delete_group(self.gi), danger=True)))
 
     def show_group(self, gi):
         if gi != self.gi:
@@ -880,11 +1196,15 @@ class RegisterGroupInspector(QtWidgets.QWidget):
         self.gi = gi
         self.update_values()
 
+    def _rename(self):
+        if self.gi is not None and self.gi < len(self.s.profile.groups):
+            set_prop(self.name, 'bad', bool(self.s.rename_group(self.gi, self.name.text())))
+
     def update_values(self):
         if self.gi is None or self.gi >= len(self.s.profile.groups):
             return
         s, g = self.s, self.s.profile.groups[self.gi]
-        self.name.setText(g.name)
+        set_idle(self.name, g.name)
         self.range_text.setText(g.range_text())
         self.scope.setVisible(len(s.profile.chips) > 1)
         targets = list(range(len(s.profile.chips))) if self.scope.isChecked() else [s.chip]
@@ -896,12 +1216,15 @@ class RegisterGroupInspector(QtWidgets.QWidget):
                        and s.known_mask(k, s.profile.index(a)) for k in targets for a in g.addresses)
         self.write_btn.setEnabled(writable)
         self.rows.clear()
+        self.ones_btn.setEnabled(not all(s.reg(s.profile.index(a)).ro for a in g.addresses))
+        self.zeros_btn.setEnabled(self.ones_btn.isEnabled())
         for a in g.addresses:
             i = s.profile.index(a)
             v = s.val[s.chip][i]
             state = ('read-only' if s.reg(i).ro else 'unsent' if s.pending(s.chip, i) else 'unset' if v is None else
                      'last known' if s.unconfirmed_mask(s.chip, i) else 'in sync')
-            item = QtWidgets.QTreeWidgetItem(['A%d' % a, '—' if v is None else str(v), state])
+            where = m.bits_text(a, g.masks[a]) if a in g.masks else 'A%d' % a
+            item = QtWidgets.QTreeWidgetItem([where, '—' if v is None else str(v), state])
             item.setData(0, Qt.UserRole, i)
             item.setToolTip(0, s.reg(i).title())
             self.rows.addTopLevelItem(item)
@@ -953,10 +1276,14 @@ class LayoutInspector(QtWidgets.QWidget):
         self.ro = Switch('Read-only')
         self.ro.setToolTip('Read-only registers are read but never written')
         self.ro.clicked.connect(lambda: self._apply(ro=self.ro.isChecked()))
+        self.nocheck = Switch('Never read back')
+        self.nocheck.setToolTip('Connection > Check writes skips this register (bits that clear themselves)')
+        self.nocheck.clicked.connect(lambda: self._apply(nocheck=self.nocheck.isChecked()))
         for r, (text, w) in enumerate((('Address', self.addr), ('Width (bits)', self.width), ('Name', self.name))):
             grid.addWidget(label(text, 'Muted'), r, 0)
             grid.addWidget(w, r, 1)
         grid.addWidget(self.ro, 3, 1)
+        grid.addWidget(self.nocheck, 4, 1)
         grid.setColumnStretch(1, 1)
         lay.addLayout(grid)
 
@@ -1034,6 +1361,7 @@ class LayoutInspector(QtWidgets.QWidget):
         self.width.setValue(reg.width)
         set_idle(self.name, reg.name)
         self.ro.setChecked(reg.ro)
+        self.nocheck.setChecked(reg.nocheck)
         for row, f in zip(self.rows, reg.fields):
             for key, text in (('name', f.name), ('lo', str(f.lo)), ('width', str(f.width)),
                               ('vmin', '%g' % f.vmin if f.vmax is not None else ''),
@@ -1130,6 +1458,122 @@ class LayoutInspector(QtWidgets.QWidget):
         self.win.run(self.s.set_fields, self.i, fields)
 
 
+class SelectionBar(QtWidgets.QFrame):
+    """Above the tiles while several registers or variables are selected: change them together."""
+    def __init__(self, session, win):
+        super().__init__()
+        self.setObjectName('SelBar')
+        self.s, self.win = session, win
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(10, 6, 6, 6)
+        host = QtWidgets.QWidget()
+        flow = FlowLayout(host, 6)
+        outer.addWidget(host)
+        self.eyebrow = label('', 'Eyebrow')
+        self.value = QtWidgets.QLineEdit()
+        self.value.setFont(mono(10))
+        self.value.setFixedWidth(96)
+        self.value.setPlaceholderText('value')
+        self.value.setToolTip('One value for every selected register or variable: decimal, 0x… or 0b…')
+        self.value.returnPressed.connect(self._set_all)
+        self.read_btn = button('Read', lambda: self.win.run(self.s.read_selection, self.scope.isChecked()))
+        self.write_btn = button('Write', lambda: self.win.run(self.s.write_selection, self.scope.isChecked()))
+        self.scope = Switch('All chips')
+        self.scope.setToolTip('Read / write the selected registers on every chip of the profile')
+        self.scope.clicked.connect(lambda _on: self.update_values())
+        self.group_name = QtWidgets.QLineEdit()
+        self.group_name.setFixedWidth(120)
+        self.group_name.setPlaceholderText('group name')
+        self.group_name.setToolTip('Empty: the address range')
+        self.group_name.returnPressed.connect(self._create_group)
+        self.join_btn = button('Join', lambda: self.win.run(self.s.join_vars, list(self.s.multi_vars)),
+                               tip='Join into one variable: the first listed (or Ctrl+clicked) is the most significant')
+        # Edit layout only: width, read-only and delete for all of them
+        self.width_box = Stepper(13)
+        self.width_btn = button('Set width', self._apply_width)
+        self.ro_btn = button('Read-only', lambda: self._layout(ro=True))
+        self.rw_btn = button('Writable', lambda: self._layout(ro=False))
+        self.delete_btn = button('', lambda: win.delete_registers(self.s.selected_regs()), danger=True)
+        self.layout_widgets = (self.width_box, self.width_btn, self.ro_btn, self.rw_btn, self.delete_btn)
+        close = button('×', self._keep_first, tip='Keep only the first (Esc)')
+        close.setFixedWidth(32)
+        for w in (self.eyebrow, self.value, button('Set all', self._set_all),
+                  button('All 1', lambda: self.win.run(self.s.set_selection_bits, True),
+                         tip="Every bit to 1 (only the fields' bits of a register with fields)"),
+                  button('All 0', lambda: self.win.run(self.s.set_selection_bits, False), tip='Every bit to 0'),
+                  self.read_btn, self.write_btn, self.scope, self.join_btn, self.group_name,
+                  button('Create group', self._create_group, primary=True)) + self.layout_widgets + (close,):
+            flow.addWidget(w)
+
+    def update_values(self):
+        s = self.s
+        idx = s.selected_regs()
+        if not idx:
+            return
+        k = s.chip
+        if s.sel[0] == 'vars':
+            ws = s.multi_vars
+            what, items = '%d VARIABLES' % len(ws), ', '.join(w.name for w in ws)
+            pend = sum(1 for w in ws if s.var_pending(w, k))
+            ro = sum(1 for w in ws if s.var_ro(w))
+            unread = sum(1 for w in ws if not s.watch_shown(w, k))
+        else:
+            what, items = '%d REGISTERS' % len(idx), m.RegisterGroup('', [s.reg(i).addr for i in idx]).range_text()
+            pend = sum(1 for i in idx if s.pending(k, i))
+            ro = sum(1 for i in idx if s.reg(i).ro)
+            unread = sum(1 for i in idx if s.val[k][i] is None)
+        parts = (['%d unsent' % pend] if pend else []) + (['%d read-only' % ro] if ro else []) + \
+                (['%d not read' % unread] if unread else [])
+        text = '%s · %s' % (what, items)
+        fm = QtGui.QFontMetrics(self.eyebrow.font())
+        self.eyebrow.setText(fm.elidedText(text, Qt.ElideRight, 260))
+        self.eyebrow.setToolTip('%s\n%s on %s · Ctrl+click adds or removes, Esc keeps only the first' % (
+            text, ', '.join(parts) or 'all in sync', s.profile.chips[k].label))
+        chips = range(len(s.profile.chips)) if self.scope.isChecked() else [k]
+        online = any(s.online(c) for c in chips)
+        self.read_btn.setEnabled(online)
+        self.write_btn.setEnabled(online and not all(s.reg(i).ro for i in idx))
+        self.scope.setVisible(len(s.profile.chips) > 1)
+        self.join_btn.setVisible(s.sel[0] == 'vars')
+        layout = self.win.editing and s.sel[0] == 'regs'
+        for w in self.layout_widgets:
+            w.setVisible(layout)
+        self.width_box.setMaximum(11 if s.profile.protocol == m.CA else 13)
+        self.width_box.setValue(max(s.reg(i).width for i in idx))
+        self.delete_btn.setText('Delete %d…' % len(idx))
+        self.delete_btn.setEnabled(len(idx) < len(s.profile.registers))
+        set_prop(self.value, 'bad', False)
+
+    def _keep_first(self):
+        s = self.s
+        if s.sel[0] == 'vars' and s.multi_vars:
+            s.select_var(s.multi_vars[0])
+        elif s.sel[0] == 'regs' and s.multi:
+            s.select_reg(s.multi[0])
+
+    def _create_group(self):
+        name = self.group_name.text()
+        self.group_name.clear()
+        self.win.group_from_selection(name)
+
+    def _set_all(self):
+        if not self.value.text().strip():
+            return
+        if self.s.sel[0] == 'vars':
+            err = self.win.run(self.s.set_vars_text, list(self.s.multi_vars), self.value.text())
+        else:
+            err = self.win.run(self.s.set_many, self.s.selected_regs(), self.value.text())
+        set_prop(self.value, 'bad', bool(err))
+
+    def _layout(self, **change):
+        idx = self.s.selected_regs()
+        self.win.run(lambda: self.s.set_registers(idx, **change))
+
+    def _apply_width(self):
+        if self.width_box.value() >= 1:
+            self._layout(width=self.width_box.value())
+
+
 class AddRegistersDialog(QtWidgets.QDialog):
     """Several registers at once, e.g. A20-A40 of one width (like the profile's "1-60")."""
     def __init__(self, session, parent=None):
@@ -1180,6 +1624,259 @@ class AddRegistersDialog(QtWidgets.QDialog):
             self.preview.setStyleSheet('color:#A8480A;')
             return
         self.accept()
+
+
+# ---------------------------------------------------------------- lookup tables
+
+def variable_names(session):
+    """Names a combo box can offer: every variable of the variable view, once each."""
+    seen = []
+    for w in session.variables():
+        if w.name not in seen:
+            seen.append(w.name)
+    return seen
+
+
+class LookupInspector(QtWidgets.QWidget):
+    """A lookup table: pick a row (double-click, or find the nearest one) and its mapped
+    columns go into their variables, like the old Phase sheet's VLOOKUP but actually written."""
+    def __init__(self, session, win):
+        super().__init__()
+        self.s, self.win, self.n, self.key = session, win, None, None
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        lay.addWidget(label('LOOKUP TABLE', 'Eyebrow'))
+        self.name = label('', mono_pt=13)
+        self.name.setFont(mono(13, True))
+        lay.addWidget(self.name)
+        self.info = label('', 'Muted', wrap=True)
+        lay.addWidget(self.info)
+        self.column = Combo()
+        self.value = QtWidgets.QLineEdit()
+        self.value.setFont(mono(10))
+        self.value.setPlaceholderText('value')
+        self.value.returnPressed.connect(self._find)
+        lay.addWidget(hbox(label('Nearest', 'Muted'), self.column, self.value, button('Find', self._find)))
+        self.table = QtWidgets.QTableWidget()
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.table.verticalHeader().setDefaultSectionSize(22)
+        self.table.setMinimumHeight(260)
+        self.table.itemDoubleClicked.connect(lambda _item: self._apply())
+        lay.addWidget(self.table, 1)
+        self.apply_btn = button('Set row', self._apply, primary=True,
+                                tip='Put the selected row into its variables (sent at once with Auto-write)')
+        lay.addWidget(hbox(self.apply_btn, None, button('Targets…', lambda: win.edit_lookup(self.n)),
+                           button('Delete table', lambda: win.delete_lookup(self.n), danger=True)))
+        lay.addWidget(label('Double-click a row to set it. Mapped columns (bold) go to variables; the others are '
+                            'only shown. The highlighted row matches the current values.', 'Muted', wrap=True))
+
+    def show_lookup(self, n):
+        lu = self.s.profile.lookups[n]
+        key = (id(self.s.profile), n, id(lu))
+        self.n = n
+        if key != self.key:
+            self.key = key
+            self.table.clear()
+            self.table.setColumnCount(len(lu.columns))
+            self.table.setRowCount(len(lu.rows))
+            heads = ['%s\n→ %s' % (c, lu.targets[c]) if c in lu.targets else c for c in lu.columns]
+            self.table.setHorizontalHeaderLabels(heads)
+            bold = QtGui.QFont(mono(9))
+            bold.setBold(True)
+            for r, row in enumerate(lu.rows):
+                for c, cell in enumerate(row):
+                    item = QtWidgets.QTableWidgetItem(str(cell))
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    item.setFont(bold if lu.columns[c] in lu.targets else mono(9))
+                    self.table.setItem(r, c, item)
+            self.table.resizeColumnsToContents()
+            self.column.clear()
+            numeric = [c for k, c in enumerate(lu.columns) if any(isinstance(row[k], (int, float)) for row in lu.rows)]
+            self.column.addItems([c for c in numeric if c not in lu.targets] + [c for c in numeric if c in lu.targets])
+        self.update_values()
+
+    def update_values(self):
+        s = self.s
+        if self.n is None or self.n >= len(s.profile.lookups):
+            return
+        lu = s.profile.lookups[self.n]
+        self.name.setText(lu.name)
+        cur = s.lookup_current(self.n)
+        try:
+            s.lookup_targets(self.n)
+            problem = ''
+        except ValueError as e:
+            problem = str(e)
+        self.info.setText(problem or '%d rows · %d of %d columns go to variables · %s' % (
+            len(lu.rows), len(lu.targets), len(lu.columns),
+            'current values = row %d' % (cur + 1) if cur is not None else 'current values match no row'))
+        self.info.setStyleSheet('color:#A8480A;' if problem else '')
+        for r in range(self.table.rowCount()):
+            for c in range(self.table.columnCount()):
+                item = self.table.item(r, c)
+                if item is not None:
+                    item.setBackground(QtGui.QBrush(QtGui.QColor(ACCENT_SOFT if r == cur else '#FFFFFF')))
+        self.apply_btn.setEnabled(bool(lu.targets) and not problem)
+
+    def _find(self):
+        try:
+            value = float(self.value.text())
+        except ValueError:
+            set_prop(self.value, 'bad', True)
+            return
+        set_prop(self.value, 'bad', False)
+        r = self.s.lookup_nearest(self.n, self.column.currentText(), value)
+        if r is not None:
+            self.table.selectRow(r)
+            self.table.scrollToItem(self.table.item(r, 0))
+
+    def _apply(self):
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            self.s.say('Select a row first (or find the nearest one).')
+            return
+        self.win.run(self.s.apply_lookup_row, self.n, rows[0].row())
+
+
+class LookupDialog(QtWidgets.QDialog):
+    """Name a table and choose which columns go to which variables."""
+    def __init__(self, session, name, columns, rows, targets=None, n=None, parent=None):
+        super().__init__(parent)
+        self.s, self.columns, self.rows, self.n = session, columns, rows, n
+        self.setWindowTitle('Lookup table')
+        self.setMinimumWidth(520)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(label('Name'))
+        self.name = QtWidgets.QLineEdit(name)
+        lay.addWidget(self.name)
+        lay.addWidget(label('%d rows. Pick the variable each column sets; leave a column empty to only show it '
+                            '(a key such as the phase).' % len(rows), 'Muted', wrap=True))
+        self.prefix = QtWidgets.QLineEdit()
+        self.prefix.setPlaceholderText('e.g. TX1_  (then Fill: column PS_VC → TX1_PS_VC)')
+        lay.addWidget(hbox(label('Prefix', 'Muted'), self.prefix, button('Fill', self._fill)))
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(10)
+        names = [''] + variable_names(session)
+        self.combos = {}
+        for r, col in enumerate(columns):
+            sample = ', '.join(str(row[r]) for row in rows[:3]) + (' …' if len(rows) > 3 else '')
+            grid.addWidget(label(col), r, 0)
+            grid.addWidget(label(sample, 'Muted', mono_pt=8.5), r, 1)
+            combo = Combo()
+            combo.setEditable(True)
+            combo.addItems(names)
+            combo.setCurrentText((targets or {}).get(col, ''))
+            combo.setMinimumWidth(180)
+            grid.addWidget(combo, r, 2)
+            self.combos[col] = combo
+        grid.setColumnStretch(1, 1)
+        box = QtWidgets.QWidget()
+        box.setLayout(grid)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(box)
+        scroll.setMinimumHeight(min(360, 34 * len(columns) + 20))
+        lay.addWidget(scroll, 1)
+        self.error = label('', wrap=True)
+        self.error.setStyleSheet('color:#A8480A;')
+        lay.addWidget(self.error)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+    def _fill(self):
+        prefix = self.prefix.text().strip()
+        for col, combo in self.combos.items():
+            if self.s.resolve_name(prefix + col) is not None:
+                combo.setCurrentText(prefix + col)
+
+    def _save(self):
+        targets = {col: combo.currentText().strip() for col, combo in self.combos.items()}
+        err = self.s.save_lookup(self.name.text(), self.columns, self.rows, targets, self.n)
+        if err:
+            self.error.setText(err)
+            return
+        self.accept()
+
+
+class SweepDialog(QtWidgets.QDialog):
+    """Write a range of values to one variable, waiting after each and optionally reading another."""
+    AFTER = (('restore', 'Go back to the value before'), ('keep', 'Stay at the last value'),
+             ('min', 'Go to where the read-back was lowest'), ('max', 'Go to where the read-back was highest'))
+
+    def __init__(self, session, w, folder, parent=None):
+        super().__init__(parent)
+        self.s, self.w, self.folder = session, w, folder
+        self.setWindowTitle('Sweep %s' % w.name)
+        self.setMinimumWidth(460)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(label('%s · %s · 0–%d' % (w.name, w.range_text(), w.full), mono_pt=9, wrap=True))
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(10)
+        self.start, self.stop, self.step = Stepper(w.full), Stepper(w.full), Stepper(max(1, w.full))
+        self.dwell = Stepper(600000)
+        self.start.setValue(session.watch_raw(w) if session.watch_known(w) else 0)
+        self.stop.setValue(w.full)
+        self.step.setValue(min(w.full or 1, session.step_of(w)[0]))
+        self.dwell.setValue(100)
+        self.dwell.setToolTip('Milliseconds')
+        self.readback = Combo()
+        self.vars = [None] + [v for v in session.variables() if v.bits != w.bits]
+        self.readback.addItems(['(nothing)'] + ['%s%s' % (v.name, ' · read-only' if session.var_ro(v) else '')
+                                                for v in self.vars[1:]])
+        ro_first = next((n for n, v in enumerate(self.vars) if v is not None and session.var_ro(v)), 0)
+        self.readback.setCurrentIndex(ro_first)
+        self.after = Combo()
+        self.after.addItems([text for _key, text in self.AFTER])
+        self.log = QtWidgets.QLineEdit()
+        self.log.setPlaceholderText('optional · CSV of time, value, read-back')
+        for r, (text, widget) in enumerate((('From', self.start), ('To', self.stop), ('Step', self.step),
+                                            ('Wait after each write', hbox(self.dwell, label('ms', 'Muted'), None)),
+                                            ('Then read', self.readback), ('Afterwards', self.after))):
+            grid.addWidget(label(text, 'Muted'), r, 0)
+            grid.addWidget(widget if widget is not self.start and widget is not self.stop and widget is not self.step
+                           else hbox(widget, None), r, 1)
+        grid.addWidget(label('Log file', 'Muted'), 6, 0)
+        grid.addWidget(hbox(self.log, button('…', self._browse)), 6, 1)
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+        self.preview = label('', 'Muted', wrap=True)
+        lay.addWidget(self.preview)
+        lay.addWidget(label('The wait runs on this PC between transfers: expect it to be a few ms longer than set '
+                            '(Windows timers), plus the transfer time. The log records when each value was really '
+                            'written. Stop after transfer ends the sweep; "Go back" then still restores the start value.',
+                            'Muted', wrap=True))
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.button(QtWidgets.QDialogButtonBox.Ok).setText('Start sweep')
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+        for box in (self.start, self.stop, self.step, self.dwell):
+            box.valueChanged.connect(self._preview)
+        self.readback.currentIndexChanged.connect(self._preview)
+        self._preview()
+
+    def _browse(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Sweep log', self.log.text() or os.path.join(
+            self.folder, '%s_sweep.csv' % re.sub(r'[^\w.-]+', '_', self.w.name)), 'CSV (*.csv)')
+        if path:
+            self.log.setText(path)
+
+    def _preview(self):
+        n = abs(self.stop.value() - self.start.value()) // max(1, self.step.value()) + 1
+        rb = self.readback.currentIndex() > 0
+        regs = len(self.s.var_masks(self.w)) + (len(self.s.var_masks(self.vars[self.readback.currentIndex()])) if rb else 0)
+        self.preview.setText('%d steps · at least %.1f s of waiting · about %d transfers' % (
+            n, n * self.dwell.value() / 1000.0, n * regs))
+
+    def params(self):
+        rb = self.vars[self.readback.currentIndex()]
+        return (self.w, self.start.value(), self.stop.value(), max(1, self.step.value()), self.dwell.value(), rb,
+                self.AFTER[self.after.currentIndex()][0], self.log.text().strip())
 
 
 def link_label(link_id):

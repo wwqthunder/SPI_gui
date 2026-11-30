@@ -1,0 +1,29 @@
+# SPI register list for one chip: one register per line
+#   address  width  [ro]  names, most significant bit first   [= start value]
+#
+# address : 12, A12 or 0x0C; a range such as 7-10 makes registers without names
+# names   : one bit each; NAME<hi:lo> (or NAME[hi:lo]) for several bits; 0 for an unused bit
+#           the names on a line must add up to the width exactly
+# value   : every writable register starts at 0 unless "= value" is given
+# ro      : read-only (read, never written)
+#
+# protocol ca            # uncomment for the chip-address protocol (classic otherwise)
+
+# five 1-bit switches
+1    5   EN_LNA EN_MIX EN_VCO EN_DIV EN_BUF
+
+# bit 4 unused, a 3-bit field, a flag
+2    5   0 GAIN<2:0> MUTE
+
+# a 10-bit word over two registers: shown as one variable FCW
+3    5   FCW<4:0>
+4    5   FCW<9:5>
+
+# a 10-bit DAC that starts at 512
+5    10  VB_LNA = 512
+
+# read-only status
+6    5   ro LOCK ADC<3:0>
+
+# spare registers, no names yet
+7-10 5

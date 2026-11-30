@@ -89,6 +89,15 @@ def _write_version(tag, folder):
         f.write('__version__ = "%s"\n' % tag)
 
 
+def in_bundle(path):
+    """True when the program file `path` runs from the portable bundle this updater manages
+    (MAIN_DIR in the current folder).  A uv / pip install or a git checkout updates otherwise."""
+    try:
+        return os.path.isdir(MAIN_DIR) and os.path.samefile(os.path.dirname(os.path.abspath(path)), MAIN_DIR)
+    except OSError:
+        return False
+
+
 def check_update():
     """True iff a newer published Release exists than what is installed.
 

@@ -32,13 +32,13 @@ def session(chips=1, readonly=False):
 
 
 class StateFailures(unittest.TestCase):
-    def test_snapshot_preserves_partial_mask(self):
+    def test_preset_preserves_partial_mask(self):
         s, sim = session()
         sim.mem[(0, None, 1)] = 0b10110
         s.set_value(0, 1, mask=3)
-        s.take_snapshot()
+        self.assertIsNone(s.save_preset())
         s.discard()
-        s.restore_snapshot(0)
+        s.apply_preset(0)
         self.assertEqual(s.touched[0][0], 3)
         s.write_all()
         self.assertEqual(sim.mem[(0, None, 1)], 0b10101)
@@ -61,8 +61,8 @@ class StateFailures(unittest.TestCase):
         s, sim = session(readonly=True)
         sim.mem[(0, None, 2)] = 7
         s.read_all()
-        s.take_snapshot()
-        s.restore_snapshot(0)
+        s.save_preset()
+        s.apply_preset(0)
         s.apply_values({'SS0': {'2': 7}})  # older saved files can include read-only values
         sim.mem[(0, None, 2)] = 9
         s.read_all()

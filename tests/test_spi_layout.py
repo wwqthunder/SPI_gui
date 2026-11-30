@@ -103,6 +103,53 @@ class LayoutEditing(unittest.TestCase):
         self.assertEqual(s.profile.name, 'renamed')
 
 
+class SelectionAndFill(unittest.TestCase):
+    def test_several_registers_change_together(self):
+        s = session()
+        s.read_all()
+        s.select_regs([2, 0, 2])
+        self.assertEqual((s.sel, s.multi, s.selected_regs()), (('regs', 0), [0, 2], [0, 2]))
+        self.assertIsNone(s.set_many([0, 2], '0x3'))
+        self.assertEqual((s.val[0][0], s.val[0][2]), (3, 3))
+        self.assertIn('A1', s.set_many([0, 2], '40'))               # 40 needs 6 bits: nothing changes
+        self.assertEqual(s.copy_text(), '3\n3')
+        self.assertIsNone(s.paste_values('5\n6'))
+        self.assertEqual((s.val[0][0], s.val[0][2]), (5, 6))
+        s.write_selection()
+        self.assertEqual((s.chipv[0][0], s.chipv[0][2]), (5, 6))
+        self.assertIn('2 selected', s.status)
+        self.assertIsNone(s.set_registers([0, 2], width=8, ro=True))
+        regs = s.profile.registers
+        self.assertEqual([(regs[0].width, regs[0].ro), (regs[2].width, regs[2].ro)], [(8, True), (8, True)])
+        self.assertEqual(s.multi, [0, 2])                           # the selection stays
+        self.assertIn('A2: field', s.set_registers([1, 2], width=3))
+        s.select_regs([1])
+        self.assertEqual((s.sel, s.multi), (('reg', 1), []))
+
+    def test_background_colour_is_kept_in_the_profile(self):
+        s = session()
+        self.assertIsNone(s.set_color([0, 2], '#BCD3F2'))
+        self.assertTrue(s.dirty)
+        restored = m.profile_from_dict(m.profile_to_dict(s.profile))
+        self.assertEqual([r.color for r in restored.registers], ['#BCD3F2', '', '#BCD3F2'])
+        self.assertIsNotNone(s.set_color([0], 'blue'))
+        self.assertIsNone(s.set_register(0, addr=9))                # the colour moves with the register
+        self.assertEqual(s.profile.registers[2].color, '#BCD3F2')
+        self.assertIsNone(s.set_color([2], ''))
+        self.assertEqual(s.profile.registers[2].color, '')
+
+    def test_fill_down(self):
+        s = session()
+        s.add_registers('A4-A5', 5)
+        s.set_value(0, 6)
+        s.profile.registers[2].ro = True
+        self.assertIsNone(s.fill_down(0, 4))                        # A2, A4; A3 is read-only
+        self.assertEqual([s.val[0][i] for i in range(5)], [6, 6, None, 6, None])
+        s.set_value(1, 200)
+        self.assertIn('does not fit', s.fill_down(1, 5))            # 200 > 5 bits: nothing changes
+        self.assertIn('no value', s.fill_down(4, 5).lower())
+
+
 class FindCopyPaste(unittest.TestCase):
     def test_find_by_address_name_and_watch(self):
         s = session()

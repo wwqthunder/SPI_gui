@@ -45,6 +45,7 @@ class _Worker(QtCore.QObject):
 class IoRunner(QtCore.QObject):
     request = QtCore.pyqtSignal(object)
     finished = QtCore.pyqtSignal(object)
+    progress = QtCore.pyqtSignal(str)       # status lines of the running job (queued to the GUI thread)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -65,6 +66,7 @@ class IoRunner(QtCore.QObject):
         event = threading.Event()
         job = SimpleNamespace(session=session.fork_for_io(event), scope=scope, method=method,
                               args=args, callback=callback, result=None, error=None, trace='')
+        job.session.on_status = self.progress.emit
         self.cancel_event = event
         self.last_job = job
         self.busy = True
