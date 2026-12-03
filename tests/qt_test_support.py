@@ -9,10 +9,11 @@ import tempfile
 
 from PyQt5 import QtGui
 
-if not os.environ.get('SPICONTROL_BACKUPS'):
-    _BACKUPS = tempfile.mkdtemp(prefix='spicontrol-backups-')
-    os.environ['SPICONTROL_BACKUPS'] = _BACKUPS
-    atexit.register(shutil.rmtree, _BACKUPS, True)
+for _name in ('SPICONTROL_BACKUPS', 'SPICONTROL_LOGS'):          # backups and the transfer log
+    if not os.environ.get(_name):
+        _folder = tempfile.mkdtemp(prefix='spicontrol-%s-' % _name[11:].lower())
+        os.environ[_name] = _folder
+        atexit.register(shutil.rmtree, _folder, True)
 
 
 def prepare_fonts(app):

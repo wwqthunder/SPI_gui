@@ -1674,19 +1674,20 @@ class Stepper(QtWidgets.QWidget):
 
 
 class AutoWriteButton(QtWidgets.QAbstractButton):
-    """Header toggle: a switch, 'Auto-write' and the current state."""
+    """Header toggle: a switch, its name ('Auto-write', 'Read back') and the current state."""
 
-    def __init__(self, parent=None):
+    def __init__(self, name='Auto-write', tip='Write every change immediately', parent=None):
         super().__init__(parent)
+        self.name = name
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip('Write every change immediately')
+        self.setToolTip(tip)
         self.f = sans(9, QtGui.QFont.DemiBold)
         self.f_state = mono(8.5)
 
     def sizeHint(self):
         fm = QtGui.QFontMetrics(self.f)
-        return QSize(12 + 36 + 10 + fm.horizontalAdvance('Auto-write') + 8 + 26 + 12, 36)
+        return QSize(12 + 36 + 10 + fm.horizontalAdvance(self.name) + 8 + 26 + 12, 36)
 
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
@@ -1707,11 +1708,11 @@ class AutoWriteButton(QtWidgets.QAbstractButton):
         p.setPen(QtGui.QColor('#F2F1EC'))
         fm = QtGui.QFontMetrics(self.f)
         x = int(track.right()) + 10
-        p.drawText(QRect(x, 0, fm.horizontalAdvance('Auto-write') + 2, self.height()), Qt.AlignLeft | Qt.AlignVCenter,
-                   'Auto-write')
+        p.drawText(QRect(x, 0, fm.horizontalAdvance(self.name) + 2, self.height()), Qt.AlignLeft | Qt.AlignVCenter,
+                   self.name)
         p.setFont(self.f_state)
         p.setPen(QtGui.QColor('#B9B7B0'))
-        p.drawText(QRect(x + fm.horizontalAdvance('Auto-write') + 8, 0, 30, self.height()),
+        p.drawText(QRect(x + fm.horizontalAdvance(self.name) + 8, 0, 30, self.height()),
                    Qt.AlignLeft | Qt.AlignVCenter, 'On' if on else 'Off')
         p.end()
 

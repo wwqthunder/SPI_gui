@@ -49,7 +49,9 @@ class TCPTransport:
     def tcp_send(self, cs, data, name):
         if not 0 <= cs < 8 or not 1 <= len(data) <= wire.MAX_SPI_BYTES:
             raise ValueError('Invalid SPI chip select or transfer length')
-        return self._exchange(name, wire.TRANSFER, bytes([cs]) + bytes(data), len(data))
+        reply = self._exchange(name, wire.TRANSFER, bytes([cs]) + bytes(data), len(data))
+        self.last_frame = (list(data), list(reply))         # for the transfer log
+        return reply
 
     def configure(self, name, clock_hz):
         """Set the session's SPI clock.  Returns the clock the board reports in Hz (0: unknown)."""

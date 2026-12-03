@@ -68,8 +68,9 @@ According to your code editor, please refer to:
 
 SPI Control is a normal Python package (`pyproject.toml`). The simplest way to install it is
 [uv](https://docs.astral.sh/uv/), which also fetches a suitable Python and keeps the program in its own
-environment. You get a `spicontrol` command (no console window); it needs Python 3.8 or newer (tested
-with 3.12 and 3.13).
+environment. You get a `spicontrol` command (no console window). It runs on Python 3.7.3 or newer (tested
+with 3.7.3 — also the portable bundle's — and 3.12, 3.13); uv itself needs 3.8+, so on 3.7 use
+`pip install <folder or zip>`, or copy the program files into the portable bundle's `python-3.7.3` folder.
 
 ```powershell
 uv tool install git+https://github.com/wwqthunder/SPI_gui      # install
@@ -312,9 +313,22 @@ columns to variables (a prefix such as `TX1_` fills the mapping when the names m
 (or find the nearest one by a column such as the phase) to set all mapped variables at once; the row
 matching the current values is highlighted. Tables are kept in the profile.
 
-**Connection ▸ Check writes (read back)** reads every written register back and retries up to 3 times;
-a register that still differs stops the batch with an error and stays unsent. Registers whose bits clear
-themselves can be marked **Never read back** in Edit layout.
+**Read back** (the switch next to Auto-write, also Connection ▸ Read back after writes; on by default)
+reads every register right after writing it, once, and the tile shows what the chip returned. Registers
+marked **Never read back** in Edit layout are skipped.
+
+**Transfer log** (the **Log** page on the right, or Connection ▸ Transfer log) shows every transfer as it
+happens and appends it to a file per day in `%LOCALAPPDATA%\OkadaLab\SPIControl\logs` (**Open file**,
+**Folder**). One line per read, write or reset: time to the millisecond, R / W / RST, the link, the chip,
+the address, the value in hex, binary and decimal, and for the NI adapter and the Pico the bytes sent and
+received. A read right after a write is its read-back. Lines starting with `#` say what the transfers
+were for (`W SS0 FCW_IN = 300 (3 registers) ok`), and that a link connected or dropped.
+
+```text
+14:05:12.031  W    NI    SS0    A3    0x14  0b10100            20   tx C0 74 | rx 00 00
+14:05:12.034  R    NI    SS0    A3    0x14  0b10100            20   tx 40 60 | rx 00 14
+14:05:12.035  #    W  SS0  A3 TMR_TRIM SGAP_TRIM  0x14  ok
+```
 
 **View ▸ Unsent colour** chooses the background of registers whose changes are not written yet
 (orange by default); the border and dot follow in a stronger shade. It is kept per computer.

@@ -340,7 +340,8 @@ class PicoLoopback(unittest.TestCase):
 
     def test_killed_client_process_does_not_hold_server_connection(self):
         code = '''
-import socket, sys
+import os, socket, sys
+sys.path.insert(0, os.getcwd())     # an embedded Python (._pth) leaves the folder out
 from TCPclient import TCPTransport
 client = TCPTransport()
 client.connections['test'] = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2)

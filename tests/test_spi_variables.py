@@ -483,7 +483,7 @@ class Sweep(unittest.TestCase):
 
 
 class WriteCheck(unittest.TestCase):
-    def test_mismatch_retries_then_stops(self):
+    def test_read_back_once_shows_what_the_chip_holds(self):
         s, sim = session()
         s.verify = True
         calls = []
@@ -495,11 +495,14 @@ class WriteCheck(unittest.TestCase):
         sim.write = flaky
         s.set_value(0, 4)
         s.set_value(2, 4)
-        with self.assertRaises(m.VerifyError):
-            s.write_all()
-        self.assertEqual(calls, [4] + [4] * m.VERIFY_TRIES)
-        self.assertEqual(s.chipv[0][2], 5)                  # what the chip really holds
-        self.assertTrue(s.pending(0, 2))                    # the wanted 4 is still unsent
+        s.write_all()                                       # no retry, no error
+        self.assertEqual(calls, [4, 4])
+        self.assertEqual((s.chipv[0][2], s.val[0][2]), (5, 5))     # the tile shows what came back
+        self.assertEqual((s.chipv[0][0], s.val[0][0]), (4, 4))
+        s.verify = False
+        s.set_value(2, 6)
+        s.write_all()
+        self.assertEqual((s.chipv[0][2], s.val[0][2]), (6, 6))     # switch off: no read, the written value
 
     def test_nocheck_and_good_writes(self):
         s, sim = session()

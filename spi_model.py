@@ -17,15 +17,10 @@ from typing import Dict, List, Optional, Tuple
 
 CLASSIC = 'classic'
 CA = 'ca'
-VERIFY_TRIES = 3            # writes per register before a read-back mismatch is an error
 
 
 class OperationCancelled(Exception):
     """A user cancellation stops between transfers, never halfway through a frame."""
-
-
-class VerifyError(Exception):
-    """A register read back differently from what was written (Check writes is on)."""
 
 BUS_ONE = re.compile(r'^([A-Za-z_]\w*)\s*[<\[](\d+)(?:[^\d<>\[\]]+(\d+))?[>\]]$')   # KP<3>, FCW[9:5], D<0～4>
 BUS_ANY = re.compile(r'([A-Za-z_]\w*)\s*[<\[]\d+(?:[^\d<>\[\]]+\d+)?[>\]]')
@@ -1096,7 +1091,7 @@ class Session:
         self.multi = []             # register indices of a several-register selection (sel 'regs')
         self.var = None             # the selected variable of the variable view (sel 'var')
         self.multi_vars = []        # several selected variables (sel 'vars')
-        self.verify = False         # read every write back (Connection > Check writes)
+        self.verify = False         # read every register back right after writing it (Read back switch)
         self.preset_loaded = None   # index of the preset loaded last (its tree row is bold)
         self.status = ''
         self.on_status = None       # set on a worker copy: shows progress while the job runs
@@ -1141,6 +1136,8 @@ class Session:
 
     def say(self, text, stamp=False):
         self.status = (time.strftime('%H:%M:%S') + '  ' + text) if stamp else text
+        if stamp and hasattr(self.links, 'note'):
+            self.links.note(text)               # what the transfers just above were for
         if self.on_status is not None:
             self.on_status(self.status)
         self.emit('status')
@@ -1646,21 +1643,10 @@ class Session:
             v = (cur & ~t) | (v & t)
             self.val[k][i] = v
         link.write(chip, reg, v, self.profile.protocol)
-        if self.verify and not reg.nocheck:
-            for attempt in range(1, VERIFY_TRIES + 1):
-                back = link.read(chip, reg, self.profile.protocol) & reg.full
-                if back == v:
-                    break
-                if attempt == VERIFY_TRIES:
-                    # The chip holds `back`; the wanted value stays as an unsent change.
-                    self.chipv[k][i] = back
-                    self.touched[k][i] = 0
-                    raise VerifyError('A%d on %s: wrote 0x%X, read back 0x%X (%d tries). Check the link, or '
-                                      'mark the register "never read back" if its bits clear themselves.'
-                                      % (reg.addr, chip.label, v, back, VERIFY_TRIES))
-                link.write(chip, reg, v, self.profile.protocol)
         self.chipv[k][i] = v
         self.touched[k][i] = 0
+        if self.verify and not reg.nocheck:
+            self._got(k, i, link.read(chip, reg, self.profile.protocol))     # read back: show what the chip holds
         return True
 
     def _offline_msg(self, k):

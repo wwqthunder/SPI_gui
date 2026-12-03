@@ -309,6 +309,7 @@ class ni845x_if:
         if rsize.value < min(write_bytes, ReadBytes):
             raise Ni845xError(-1, 'Incomplete SPI reply: %d bytes.' % rsize.value)
         read_data = [rbuf[i] for i in range(min(rsize.value, ReadBytes))]
+        self.last_frame = (list(WriteData), read_data)      # for the transfer log
         return read_data
 
     def spi_read(self, cs, add, size):

@@ -17,7 +17,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import Qt
 
 import spi_model as m
-from spi_links import LinkError, LinkSet
+from spi_links import LinkError, LinkSet, TransferLog
 from spi_worker import IoRunner
 from spi_panels import (AddRegistersDialog, LayoutInspector, Library, LinksPanel, LookupDialog, LookupInspector,
                         PickPanel, ProfileDialog, RegisterInspector, SelectionBar, SweepDialog, WatchInspector,
@@ -58,6 +58,7 @@ class InputBlocker(QtCore.QObject):
 class MainWindow(QtWidgets.QMainWindow):
     update_checked = QtCore.pyqtSignal(bool, bool)      # newer release found, silent check
     update_finished = QtCore.pyqtSignal(bool)
+    log_line = QtCore.pyqtSignal(str)                    # a transfer-log line, from any thread
 
     def __init__(self, path=None):
         super().__init__()
@@ -71,8 +72,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.links = LinkSet(simulate=self.settings.value('simulate', False, type=bool),
                              clock_khz=self.settings.value('clock_khz', 1000, type=int),
                              voltage=float(self.settings.value('voltage', 2.5)))
+        self.transfer_log = TransferLog(self.logs_dir())
+        self.transfer_log.listeners.append(self.log_line.emit)
+        self.links.logger = self.transfer_log
         self.s = m.Session(self.links)
-        self.s.verify = self.settings.value('verify', False, type=bool)
+        self.s.verify = self.settings.value('verify', True, type=bool)
         self._closing = False
         self._closed = False
         self.runner = None
@@ -84,6 +88,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._settings_queue = None         # settings files still to apply after an auto-write
         self._busy_timer = QtCore.QTimer(self, singleShot=True, interval=300, timeout=self._show_busy)
         self._build()
+        self.log_line.connect(self.rail.append_log)
         self.blocker = InputBlocker(self.centralWidget(), self.menuBar(), self.links_panel)
         self.s.subscribe(self.on_change)
         start = path or self.settings.value('last_path', '', type=str)
@@ -132,11 +137,14 @@ class MainWindow(QtWidgets.QMainWindow):
         hl.addStretch(1)
         self.auto_btn = AutoWriteButton()
         self.auto_btn.clicked.connect(lambda: self.s.set_auto(self.auto_btn.isChecked()))
+        self.readback_btn = AutoWriteButton('Read back', 'Read every register back right after writing it')
+        self.readback_btn.setChecked(self.s.verify)
+        self.readback_btn.clicked.connect(lambda: self.set_verify(self.readback_btn.isChecked()))
         self.read_all_btn = button('Read all', lambda: self.run(self.s.read_all))
         self.discard_btn = button('Discard', lambda: self.s.discard(), tip='Drop unsent changes')
         self.write_btn = button('Write', lambda: self.run(self.s.write_all))
         self.write_btn.setObjectName('WriteBtn')
-        for b in (self.auto_btn, self.read_all_btn, self.discard_btn, self.write_btn):
+        for b in (self.auto_btn, self.readback_btn, self.read_all_btn, self.discard_btn, self.write_btn):
             hl.addWidget(b)
         root.addWidget(header)
 
@@ -336,12 +344,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ni_action = action(connection, 'Connect NI', lambda: self.toggle_link(self.links.get('ni')))
         action(connection, 'Discover Pico', self.discover)
         connection.addSeparator()
-        self.verify_action = connection.addAction('Check writes (read back)')
+        self.verify_action = connection.addAction('Read back after writes')
         self.verify_action.setCheckable(True)
         self.verify_action.setChecked(self.s.verify)
-        self.verify_action.setToolTip('Read every written register back; retry up to %d times, then stop with an error'
-                                      % m.VERIFY_TRIES)
+        self.verify_action.setToolTip('Read every register back right after writing it (the Read back switch)')
         self.verify_action.triggered.connect(self.set_verify)
+        action(connection, 'Transfer log', lambda: self.rail.show_page('log'))
         self.sim_action = connection.addAction('Simulate hardware')
         self.sim_action.setCheckable(True)
         self.sim_action.triggered.connect(self.set_simulate)
@@ -841,6 +849,22 @@ class MainWindow(QtWidgets.QMainWindow):
             s.say('Could not save a backup of the values (see the console)')
             return None
 
+    # ------------------------------------------------------------ transfer log
+    def logs_dir(self):
+        return os.environ.get('SPICONTROL_LOGS') or os.path.join(
+            os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'OkadaLab', 'SPIControl', 'logs')
+
+    def open_log_file(self):
+        path = self.transfer_log.path()
+        if not os.path.exists(path):
+            return self.s.say('Nothing logged today yet · %s' % path)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+
+    def open_logs_folder(self):
+        folder = self.logs_dir()
+        os.makedirs(folder, exist_ok=True)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
+
     def open_backups(self):
         folder = self.backups_dir()
         os.makedirs(folder, exist_ok=True)
@@ -913,7 +937,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.s.verify = bool(on)
         self.settings.setValue('verify', bool(on))
         self.verify_action.setChecked(bool(on))
-        self.s.say('Check writes %s' % ('on · every write is read back' if on else 'off'))
+        self.readback_btn.setChecked(bool(on))
+        self.s.say('Read back after writes %s' % ('on' if on else 'off'))
 
     def set_scale(self, k):
         self.tiles.set_scale(k)

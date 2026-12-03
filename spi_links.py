@@ -4,9 +4,12 @@ Every link reads, writes and resets one chip of a profile (chip select, and the 
 address under the CA protocol).  The frame encoding is the tested code in
 ni845x_if.py and TCPclient.py; this module only manages connections.
 """
-import socket
-import time
 import copy
+import datetime
+import os
+import socket
+import threading
+import time
 from collections import OrderedDict
 
 from spi_model import CA
@@ -21,6 +24,53 @@ DISCOVERY_MESSAGE = wire.DISCOVERY_MESSAGE
 
 class LinkError(Exception):
     pass
+
+
+class TransferLog:
+    """Every SPI transfer as one line, appended to a file per day and passed to listeners.
+
+    Written from the IO thread: listeners must be safe to call there (the window emits a Qt
+    signal, which queues the line to the GUI thread).  A log problem never stops a transfer."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.listeners = []
+        self._lock = threading.Lock()
+
+    def path(self, day=None):
+        return os.path.join(self.folder, 'spi-%s.log' % (day or time.strftime('%Y-%m-%d')))
+
+    def write(self, text):
+        line = '%s  %s' % (datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3], text)
+        with self._lock:
+            try:
+                os.makedirs(self.folder, exist_ok=True)
+                with open(self.path(), 'a', encoding='utf-8') as f:
+                    f.write(line + '\n')
+            except OSError:
+                pass
+        for fn in list(self.listeners):
+            try:
+                fn(line)
+            except Exception:           # a closed window must not break the transfer
+                pass
+        return line
+
+
+def transfer_line(op, link, chip, reg, value=None, frame=None, error=None):
+    """'W    NI    SS0    A3    0x14  0b10100          20   tx C0 74 | rx 00 00'"""
+    text = '%-4s %-5s %-6s' % (op, link, chip.label)
+    if reg is not None:
+        text += ' A%-4d' % reg.addr
+        if value is not None:
+            text += ' 0x%0*X  %-15s %5d' % ((reg.width + 3) // 4, value, '0b' + format(value, '0%db' % reg.width),
+                                           value)
+    if error is not None:
+        text += '  FAILED: %s' % (str(error) or type(error).__name__)
+    elif frame:
+        tx, rx = frame
+        text += '   tx %s | rx %s' % (' '.join('%02X' % b for b in tx), ' '.join('%02X' % b for b in rx))
+    return text
 
 
 class SimBackend:
@@ -100,6 +150,16 @@ class NiBackend:
         except Ni845xError as e:
             raise LinkError(str(e))
 
+    def describe(self):
+        return '%d kHz, %.1f V' % (self.clock_khz, self.voltage)
+
+    def take_frame(self):
+        """(bytes sent, bytes received) of the last transfer, then forget them."""
+        frame = getattr(self.ni, 'last_frame', None)
+        if self.ni is not None:
+            self.ni.last_frame = None
+        return frame
+
     def read(self, chip, reg, protocol):
         if protocol == CA:
             return self._call(self.ni.read_reg, chip.ss, chip.caddr or 0, reg.addr)
@@ -165,6 +225,16 @@ class PicoBackend:
         except (OSError, IndexError) as e:
             raise LinkError('Pico %s: transfer failed (%s).' % (self.name, e or 'no reply'))
 
+    def describe(self):
+        return '%s:%s, %d kHz' % (self.ip, self.port, self.clock_khz)
+
+    def take_frame(self):
+        """(bytes sent, bytes received) of the last transfer, then forget them."""
+        frame = getattr(self.client, 'last_frame', None)
+        if self.client is not None:
+            self.client.last_frame = None
+        return frame
+
     def read(self, chip, reg, protocol):
         if protocol == CA:
             return self._call(self.client.read_reg, chip.ss, chip.caddr or 0, reg.addr)
@@ -193,19 +263,25 @@ class Link:
         self.addr = addr            # shown in the links panel
         self.connected = False
         self.changed = lambda _id, forget=False: None
+        self.log = lambda text: None    # the transfer log (LinkSet.add connects it)
 
     def connect(self):
         if self.connected:
             return
         self.backend.open()
         self.connected = True
+        describe = getattr(self.backend, 'describe', None)
+        self.log('#    %s connected%s' % (self.name, ' · ' + describe() if describe else ''))
         self.changed(self.id)
 
     def disconnect(self):
+        was = self.connected
         try:
             self.backend.close()
         finally:
             self.connected = False
+            if was:
+                self.log('#    %s disconnected' % self.name)
             self.changed(self.id)
 
     def _check(self):
@@ -213,25 +289,34 @@ class Link:
             raise LinkError('%s is not connected.' % self.name)
 
     def read(self, chip, reg, protocol):
-        return self._transfer(self.backend.read, chip, reg, protocol) & reg.full
+        return self._transfer('R', chip, reg, None, lambda: self.backend.read(chip, reg, protocol) & reg.full)
 
     def write(self, chip, reg, value, protocol):
-        self._transfer(self.backend.write, chip, reg, value & reg.full, protocol)
+        value &= reg.full
+        self._transfer('W', chip, reg, value, lambda: self.backend.write(chip, reg, value, protocol))
 
     def reset(self, chip, protocol):
-        self._transfer(self.backend.reset, chip, protocol)
+        self._transfer('RST', chip, None, None, lambda: self.backend.reset(chip, protocol))
 
-    def _transfer(self, fn, *args):
+    def _transfer(self, op, chip, reg, value, call):
+        """One transfer, logged with its value: what was written, or what a read brought back."""
         self._check()
+        take = getattr(self.backend, 'take_frame', None)
+        if take is not None:
+            take()                          # forget the frame of an earlier transfer
         try:
-            return fn(*args)
-        except Exception:
+            result = call()
+        except Exception as e:
+            self.log(transfer_line(op, self.short, chip, reg, value, error=e))
             # Never retry an uncertain write. Reconnect before the next transfer.
             try:
                 self.disconnect()
             except Exception:
                 pass
             raise
+        self.log(transfer_line(op, self.short, chip, reg, result if op == 'R' else value,
+                               take() if take is not None else None))
+        return result
 
 
 def discover_picos(timeout=1.5):
@@ -268,6 +353,7 @@ class LinkSet:
         self.links = OrderedDict()
         self._subs = []
         self.found = []             # [(name, ip, port)] from the last discovery, not connected yet
+        self.logger = None          # a TransferLog (the window sets one): every transfer as a line
         self.add(Link('ni', 'NI USB-8452', 'NI', 'ni', self._backend('ni')))
 
     def _backend(self, kind, name=None, ip=None, port=None):
@@ -279,8 +365,17 @@ class LinkSet:
 
     def add(self, link):
         link.changed = self._changed
+        link.log = self._log_line
         self.links[link.id] = link
         return link
+
+    def _log_line(self, text):
+        if self.logger is not None:
+            self.logger.write(text)
+
+    def note(self, text):
+        """A line of context in the transfer log: what was done, a read-back mismatch."""
+        self._log_line('#    ' + text)
 
     def subscribe(self, fn):
         self._subs.append(fn)

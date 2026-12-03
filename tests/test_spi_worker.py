@@ -809,18 +809,19 @@ class WorkerGui(unittest.TestCase):
         self.assertTrue(any(t.startswith('Sweep A1 · 4 of 4') for t in statuses), statuses)
         self.assertIn('Sweep A1 · 4 steps', s.status)
         self.assertEqual(win.links.get('ni').backend.mem[(0, None, 1)], 3)
-        win.set_verify(True)
-        self.assertTrue(win.settings.value('verify', type=bool))
+        win.set_verify(False)
+        self.assertFalse(win.settings.value('verify', type=bool) or win.readback_btn.isChecked())
+        win.readback_btn.click()                                    # the header switch
+        self.assertTrue(s.verify and win.verify_action.isChecked() and win.settings.value('verify', type=bool))
         backend = win.links.get('ni').backend
         write = backend.write
         backend.write = lambda chip, reg, value, protocol: write(chip, reg, value ^ 1, protocol)
         s.set_value(0, 4)
         win.run(s.write_all)
         self.idle()
-        self.assertTrue(any('read back' in str(d) for d in self.dialogs), self.dialogs)
-        self.assertTrue(s.pending(0, 0))
+        self.assertEqual(self.dialogs, [])                          # read back once: no retry, no error
+        self.assertEqual((s.chipv[0][0], s.val[0][0]), (5, 5))     # the tile shows what came back
         backend.write = write
-        win.set_verify(False)
 
     def test_settings_files_apply_in_order_with_auto_write(self):
         win, s = self.win, self.win.s
@@ -943,7 +944,9 @@ class WorkerGui(unittest.TestCase):
     def test_right_panel_pages(self):
         win, s, rail = self.win, self.win.s, self.win.rail
         self.assertEqual(rail.page(), 'groups')
-        self.assertEqual(list(rail.tabs), ['groups', 'tables', 'details'])
+        self.assertEqual(list(rail.tabs), ['groups', 'tables', 'details', 'log'])
+        tabs = [rail.tabs[k] for k in rail.tabs]                    # four tabs still fit the panel
+        self.assertLessEqual(tabs[-1].geometry().right(), tabs[-1].parentWidget().width())
         self.assertFalse(win.sel_bar.isVisible())
         tiles = win.tiles
         QtTest.QTest.mouseClick(tiles, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, tiles.geo[2]['rect'].center())
@@ -1009,7 +1012,8 @@ class WorkerGui(unittest.TestCase):
 
     def test_application_quit_during_io_subprocess(self):
         code = textwrap.dedent('''
-            import os, tempfile, time
+            import os, sys, tempfile, time
+            sys.path.insert(0, os.getcwd())     # an embedded Python (._pth) leaves the folder out
             os.environ['QT_QPA_PLATFORM'] = 'offscreen'
             os.environ['SPICONTROL_INI'] = os.path.join(tempfile.mkdtemp(), 'quit.ini')
             from PyQt5 import QtCore, QtWidgets

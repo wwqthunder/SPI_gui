@@ -105,7 +105,8 @@ class Library(QtWidgets.QWidget):
 
     Pages only change when asked to (a tab, double-click, Details), except that a new group or
     table selection shows its page and Edit layout / bit picking show Details."""
-    PAGES = (('groups', 'Groups'), ('tables', 'Tables'), ('details', 'Details'))
+    PAGES = (('groups', 'Groups'), ('tables', 'Tables'), ('details', 'Details'), ('log', 'Log'))
+    LOG_LINES = 5000                        # lines kept in view (the file keeps everything)
 
     def __init__(self, session, win, group_insp, lookup_insp, details):
         super().__init__()
@@ -142,7 +143,8 @@ class Library(QtWidgets.QWidget):
         self.stack = QtWidgets.QStackedWidget()
         lay.addWidget(self.stack, 1)
         self.pages = {}
-        for key, page in (('groups', self._groups_page()), ('tables', self._tables_page()), ('details', details)):
+        for key, page in (('groups', self._groups_page()), ('tables', self._tables_page()), ('details', details),
+                          ('log', self._log_page())):
             self.pages[key] = page
             self.stack.addWidget(page)
         self.show_page('groups')
@@ -244,6 +246,30 @@ class Library(QtWidgets.QWidget):
         lay.addWidget(self.table_hint)
         lay.addWidget(self.lookup_insp, 1)
         return page
+
+    def _log_page(self):
+        page, lay = self._page()
+        lay.addWidget(hbox(label('TRANSFER LOG', 'Eyebrow'), None,
+                           button('Open file', self.win.open_log_file, tip="Today's log in your text editor"),
+                           button('Folder', self.win.open_logs_folder, tip='Every day has its own file'),
+                           button('Clear', lambda: self.log_view.clear(), tip='Clear this view; the file keeps everything')))
+        self.log_view = QtWidgets.QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        self.log_view.setMaximumBlockCount(self.LOG_LINES)
+        self.log_view.setFont(mono(8))
+        lay.addWidget(self.log_view, 1)
+        lay.addWidget(label('Every read and write with its value (hex, binary, decimal) and the bytes on the wire. '
+                            'R right after W is the read-back (the Read back switch). Saved to\n%s'
+                            % self.win.transfer_log.folder, 'Muted', wrap=True, selectable=True))
+        return page
+
+    def append_log(self, line):
+        bar = self.log_view.verticalScrollBar()
+        follow = bar.value() >= bar.maximum() - 2           # at the end: keep following new lines
+        self.log_view.appendPlainText(line)
+        if follow:
+            bar.setValue(bar.maximum())
 
     def show_page(self, key):
         self.stack.setCurrentWidget(self.pages[key])
@@ -1277,7 +1303,7 @@ class LayoutInspector(QtWidgets.QWidget):
         self.ro.setToolTip('Read-only registers are read but never written')
         self.ro.clicked.connect(lambda: self._apply(ro=self.ro.isChecked()))
         self.nocheck = Switch('Never read back')
-        self.nocheck.setToolTip('Connection > Check writes skips this register (bits that clear themselves)')
+        self.nocheck.setToolTip('Read back skips this register (bits that clear themselves)')
         self.nocheck.clicked.connect(lambda: self._apply(nocheck=self.nocheck.isChecked()))
         for r, (text, w) in enumerate((('Address', self.addr), ('Width (bits)', self.width), ('Name', self.name))):
             grid.addWidget(label(text, 'Muted'), r, 0)

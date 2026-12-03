@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 import spi_model as m                   # noqa: E402
-from spi_links import LinkSet           # noqa: E402
+from spi_links import LinkSet, TransferLog       # noqa: E402
 from ni845x_if import ni845x_if         # noqa: E402
 
 SELECT = c.CFUNCTYPE(c.c_int32, c.c_uint64, c.c_uint32)
@@ -44,6 +44,7 @@ class ByteChips:
         self.cs = None
         self.log = []                   # (cs, 'W' | 'R' | 'RST', addr, value)
         self.threads = set()            # threads that called the driver
+        self.fail_next = False          # the next transfer returns an error status
 
     def install(self, ni):
         def select(handle, cs):
@@ -52,6 +53,9 @@ class ByteChips:
 
         def transfer(dev, config, n, tx, nr, rx):
             self.threads.add(threading.get_ident())
+            if self.fail_next:
+                self.fail_next = False
+                return -301
             data = [tx[i] for i in range(n)]
             reply = self.frame(data)
             for i, b in enumerate(reply):
@@ -276,15 +280,16 @@ class ClassicFrames(Quiet):
         self.assertEqual(sorted(set(reads)), [111, 112])
         self.assertEqual(hw.mem[(0, None, 131)], 77)
 
-    def test_check_writes_retries_then_reports(self):
+    def test_read_back_after_each_write(self):
         s, hw = ni_session(CLASSIC, auto=True, verify=True, sticky={4: 0b00100})
         s.read_all()
         hw.log.clear()
-        s.set_var(var(s, 'FCW'), 3)                 # a good register: write + one read back
+        s.set_var(var(s, 'FCW'), 3)                 # write, then one read back
         self.assertEqual([op for _cs, op, _a, _v in hw.log], ['W', 'R'])
-        with self.assertRaises(m.VerifyError):
-            s.set_var(var(s, 'A4'), 31)              # bit 2 is stuck at 0 on the chip
-        self.assertEqual(len([1 for a, _v in hw.writes() if a == 4]), m.VERIFY_TRIES)
+        hw.log.clear()
+        s.set_var(var(s, 'A4'), 31)                 # bit 2 is stuck at 0 on the chip: once, no retry
+        self.assertEqual([(op, a, v) for _cs, op, a, v in hw.log], [('W', 4, 31), ('R', 4, 0b11011)])
+        self.assertEqual(s.watch_raw(var(s, 'A4')), 0b11011)
 
     def test_chips_on_their_own_chip_select(self):
         s, hw = ni_session(CLASSIC, chips=(('SS0', 0, None), ('SS1', 1, None)), auto=True)
@@ -328,7 +333,8 @@ class WindowAndWorker(Quiet):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         for p in (patch.dict(os.environ, SPICONTROL_INI=os.path.join(folder.name, 's.ini'),
-                             SPICONTROL_BACKUPS=os.path.join(folder.name, 'backups')),
+                             SPICONTROL_BACKUPS=os.path.join(folder.name, 'backups'),
+                             SPICONTROL_LOGS=os.path.join(folder.name, 'logs')),
                   patch.object(QtWidgets.QMessageBox, 'critical', lambda *a: self.dialogs.append(a[-1]))):
             p.start()
             self.addCleanup(p.stop)
@@ -375,6 +381,51 @@ class WindowAndWorker(Quiet):
         self.assertEqual(len(hw.threads), 1)                               # one thread owns the adapter
         self.assertEqual(self.dialogs, [])
         self.assertFalse([a for a, _v in hw.writes() if a in (111, 112, 114)])
+        # Read back is on by default: every write above was read back, and all of it is in the log.
+        self.assertTrue(s.verify)
+        self.QtTest.QTest.qWait(20)                                       # queued log lines reach the view
+        shown = win.rail.log_view.toPlainText()
+        self.assertRegex(shown, r'W +NI +SS0 +A131 +0x014')                 # DAC 20, the last sweep step
+        self.assertRegex(shown, r'R +NI +SS0 +A131 +0x014')                 # ... and its read-back
+        self.assertIn('tx ', shown)
+        with open(win.transfer_log.path(), encoding='utf-8') as f:
+            self.assertEqual(f.read().splitlines(), shown.splitlines())
+
+
+class TransferLogLines(Quiet):
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.log = TransferLog(folder.name)
+        self.lines = []
+        self.log.listeners.append(self.lines.append)
+
+    def test_every_transfer_with_value_bytes_and_read_back_notes(self):
+        s, hw = ni_session(CLASSIC, verify=True, auto=True, sticky={4: 0b00100})
+        s.links.logger = self.log
+        hw.mem[(0, None, 3)] = 0b11011
+        s.read_reg(0, s.profile.index(3))
+        self.assertRegex(self.lines[-1], r'^\d\d:\d\d:\d\d\.\d{3}  R    NI    SS0    A3    0x1B  0b11011 +27   '
+                                         r'tx 40 60 \| rx E0 FB$')
+        s.set_var(var(s, 'DAC<9:0>'), 900)          # a wide register: the 13-bit frame, then its read-back
+        self.assertRegex(self.lines[-3], r'W +NI +SS0 +A131 +0x384 +0b1110000100 +900 +tx B0 63 84 \| rx ')
+        self.assertRegex(self.lines[-2], r'R +NI +SS0 +A131 +0x384 ')
+        self.assertIn('#    W  SS0  DAC<9:0> = 900  (1 register)  ok', self.lines[-1])
+        s.set_var(var(s, 'A4'), 31)                 # bit 2 stuck at 0: the read-back line says so
+        self.assertRegex(self.lines[-3], r'W +NI +SS0 +A4 +0x1F ')
+        self.assertRegex(self.lines[-2], r'R +NI +SS0 +A4 +0x1B ')
+        with open(self.log.path(), encoding='utf-8') as f:
+            self.assertEqual(f.read().splitlines(), self.lines)
+
+    def test_a_failed_transfer_is_logged_and_the_link_dropped(self):
+        s, hw = ni_session(CLASSIC)
+        s.links.logger = self.log
+        hw.fail_next = True
+        with self.assertRaises(Exception):
+            s.read_reg(0, s.profile.index(1))
+        self.assertIn('R    NI    SS0    A1     FAILED: ', self.lines[-2])
+        self.assertIn('#    NI USB-8452 disconnected', self.lines[-1])
 
 
 if __name__ == '__main__':
